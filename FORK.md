@@ -45,8 +45,13 @@ git diff --stat upstream/main  # 复核：增量应当仍然只有清单里的�
    - 迁移回归：`src/backend/data/db/__tests__/presetMessageMigration.test.ts`（全新安装、从官方版
      升级、从 fork 首个版本升级三条路径）以及同目录的 `migrationRunner`、`backup*` 套件。
    - 聊天输入框：`src/frontend/features/chat/components/ChatInput`。
-   - 本机路径含 `android` 时，jest 的 `testPathIgnorePatterns` 会忽略全部测试，需要显式覆盖：
-     `pnpm exec jest <路径> --testPathIgnorePatterns "/node_modules/" "/.context/" "/ios/" "/packages/ai-runtime/" "/__tests__/_"`。
+   - 设置页增删改：`src/frontend/features/settings/presetMessages`、`src/frontend/hooks/presetMessage`。
+   - 本机路径含 `android` 时，jest 配置里的 `/android/` 规则会匹配仓库自身路径并忽略全部测试，需要去掉
+     这一项、显式覆盖其余规则。Git Bash 会把以 `/` 开头的参数改写成 `C:\Program Files\Git\...`，规则形同虚设，
+     所以要加 `MSYS_NO_PATHCONV=1`（PowerShell 不需要）。先用 `--listTests` 自检，结果里不应出现
+     `packages\ai-runtime` 和 `__tests__\_*`（它们在上游规则里本就被排除）：
+     `MSYS_NO_PATHCONV=1 pnpm exec jest --listTests --testPathIgnorePatterns "/node_modules/" "/.context/" "/ios/" "/packages/ai-runtime/" "/__tests__/_"`，
+     跑测试时把 `--listTests` 换成测试路径即可。
 4. **推送**：`git push origin main`。上游的提交常含 workflow 文件，`gh` 的令牌默认没有
    `workflow` 权限会被 GitHub 拒绝，因此推送走 SSH（本仓库本地配置已把 `github.com` 的推送
    重写到 `ssh://git@ssh.github.com:443/`）。
@@ -56,4 +61,29 @@ git diff --stat upstream/main  # 复核：增量应当仍然只有清单里的�
 以下检查在 Windows 上会对**上游自有文件**报错，与 fork 增量无关，同步时不必试图修复：
 `pnpm design:check`、`pnpm ui:check-boundaries`（路径分隔符导致豁免名单不匹配），
 `pnpm skills:check`（`core.symlinks=false` 时符号链接被检出为普通文件），
-以及 `scripts/__tests__` 中依赖符号链接、clang 或 POSIX 路径的套件。
+以及 `scripts/__tests__` 中依赖符号链接、clang 或 POSIX 路径的套件。`pnpm check:changed` 的封装脚本
+在 Git Bash 里按名字拉不起 `pnpm`（`spawnSync pnpm ENOENT`），直接执行等价的
+`pnpm exec oxlint <文件>`、`pnpm exec eslint <文件>` 和 `pnpm typecheck:app` 即可。
+
+## 本机打 APK 自测（Windows）
+
+`android/` 是 `expo prebuild` 的产物，不在版本库里，新克隆要先生成再打包：
+
+```bash
+PROFILE=preview pnpm exec expo prebuild --clean --platform android --no-install
+cd android && ./gradlew assembleRelease
+```
+
+产物是 `android/app/build/outputs/apk/release/app-release.apk`（`PROFILE=preview` 对应包名
+`com.cherryai.cherrystudio_app.preview`）。0.7.0 在 Windows 上会依次遇到两个与 fork 增量无关的障碍：
+
+1. **libssh2 解包**：`modules/ssh/prepareLibssh2.cjs` 调用 `tar`，Git Bash 自带的 GNU tar 把
+   `D:\...` 当成远程主机（`Cannot connect to D: resolve failed`）。让 Windows 自带的 tar 优先，
+   手动跑一次填好缓存，之后 Gradle 会直接复用：
+   `PATH="/c/Windows/System32:$PATH" node modules/ssh/prepareLibssh2.cjs`。
+2. **Metro 路径分隔符**：`metro.config.js` 里 `browserRedirect` 的正则只匹配 `/`，Windows 路径匹配不上，
+   `createBundleReleaseJsAndAssets` 报 `Unable to resolve module node:os from @libp2p/utils`。
+   构建前在本地把 `context.originModulePath` 和 `path.relative(...)` 的结果
+   `.split(path.sep).join('/')`，**不要提交**这处改动。
+
+自测包只用于模拟器验证。对外发布按 [Local EAS Builds](docs/guides/local-builds.md) 或 EAS 云端构建走。
