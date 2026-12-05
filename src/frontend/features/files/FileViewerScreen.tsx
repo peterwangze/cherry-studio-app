@@ -6,14 +6,15 @@ import { useTranslation } from 'react-i18next';
 import { View } from 'react-native';
 import { useUniwind } from 'uniwind';
 
+import { useTemporaryFilePreview } from '@/frontend/appShell/filePreview';
 import { RouteHeader } from '@/frontend/appShell/header';
 import {
   parseChatPreviewSource,
   parseChatRoute,
   type ChatRouteParamsInput,
   type ChatTarget,
+  useLocalChat,
 } from '@/frontend/appShell/navigation/chat';
-import type { FilePaneFile } from '@/frontend/appShell/pane/state';
 import { fileEntryPreviewKind, useResolvedFile } from '@/frontend/components/FileEntryPreview';
 import { useThemeColor } from '@/frontend/hooks/useThemeColor';
 import { getSingleRouteParam } from '@/frontend/utils/routeParams';
@@ -22,6 +23,7 @@ import { type FileEntryId, FileEntryIdSchema } from '@/shared/data/types/file';
 import { FileDocumentViewer } from './components/FileDocumentViewer';
 import { FileImageViewer } from './components/FileImageViewer';
 import { FileTextViewer } from './components/FileTextViewer';
+import type { FileViewerSource } from './fileViewerSource';
 
 export function FileViewerScreen() {
   const { t } = useTranslation();
@@ -30,10 +32,12 @@ export function FileViewerScreen() {
   const params = useLocalSearchParams<{
     fileEntryId?: string | string[];
     imageEditRequestId?: string | string[];
+    previewRequestId?: string | string[];
     sourceChat?: string | string[];
   }>();
   const sourceChat = parseChatPreviewSource(getSingleRouteParam(params.sourceChat));
   const imageEditRequestId = getSingleRouteParam(params.imageEditRequestId);
+  const previewRequestId = getSingleRouteParam(params.previewRequestId);
   const entryId = FileEntryIdSchema.safeParse(getSingleRouteParam(params.fileEntryId));
 
   if (!entryId.success) {
@@ -57,25 +61,36 @@ export function FileViewerScreen() {
         }}
       />
       <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
-      <FileViewer
-        entryId={entryId.data}
-        imageEditRequestId={imageEditRequestId}
-        sourceChat={sourceChat}
-        key={`${entryId.data}:${imageEditRequestId ?? ''}`}
-      />
+      {previewRequestId ? (
+        <TemporaryFileViewer
+          entryId={entryId.data}
+          requestId={previewRequestId}
+          key={previewRequestId}
+        />
+      ) : (
+        <FileViewer
+          entryId={entryId.data}
+          imageEditRequestId={imageEditRequestId}
+          sourceChat={sourceChat}
+          key={`${entryId.data}:${imageEditRequestId ?? ''}`}
+        />
+      )}
     </>
   );
 }
 
-/** The same viewer beside the chat; Office references go to the conversation it sits next to. */
-export function FileViewerPane({ entryId, imageEditRequestId }: FilePaneFile) {
+type FileViewerPaneProps = { entryId: FileEntryId; imageEditRequestId?: string };
+
+/** The same viewer inside Files Master-Detail; Office references use the active chat. */
+export function FileViewerPane({ entryId, imageEditRequestId }: FileViewerPaneProps) {
   const chatRoute = parseChatRoute(useGlobalSearchParams<ChatRouteParamsInput>());
+  const localChat = useLocalChat();
 
   return (
     <FileViewer
       entryId={entryId}
       imageEditRequestId={imageEditRequestId}
-      sourceChat={chatRoute.status === 'ready' ? chatRoute.target : undefined}
+      sourceChat={chatRoute.status === 'ready' ? chatRoute.target : localChat}
       key={`${entryId}:${imageEditRequestId ?? ''}`}
     />
   );
@@ -93,7 +108,6 @@ function FileViewer({
   const { t } = useTranslation();
   const query = useResolvedFile(entryId);
   const file = query.data;
-  const kind = file ? fileEntryPreviewKind(file.entry) : 'document';
 
   return (
     <View className="flex-1 bg-background">
@@ -113,22 +127,62 @@ function FileViewer({
             )}
           </View>
         </>
-      ) : kind === 'image' ? (
-        <FileImageViewer
-          file={file}
-          imageEditRequestId={imageEditRequestId}
-          key={`${file.entry.updatedAt}:${file.uri}`}
-        />
-      ) : kind === 'document' || kind === 'audio' ? (
-        <FileDocumentViewer file={file} sourceChat={sourceChat} key={file.entry.id} />
       ) : (
-        <FileTextViewer
-          file={file}
-          key={`${file.entry.updatedAt}:${file.uri}`}
-          kind={kind}
+        <FileViewerContent
+          file={{ ...file, kind: 'managed' }}
+          imageEditRequestId={imageEditRequestId}
           sourceChat={sourceChat}
         />
       )}
     </View>
+  );
+}
+
+function TemporaryFileViewer({ entryId, requestId }: { entryId: string; requestId: string }) {
+  const { t } = useTranslation();
+  const file = useTemporaryFilePreview(requestId, entryId);
+
+  return (
+    <View className="flex-1 bg-background">
+      {file ? (
+        <FileViewerContent file={{ ...file, kind: 'temporary' }} />
+      ) : (
+        <>
+          <RouteHeader title={t('filePreview.unavailable')} />
+          <View className="flex-1 items-center justify-center p-6">
+            <ContentState.Error title={t('filePreview.unavailable')} />
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
+function FileViewerContent({
+  file,
+  imageEditRequestId,
+  sourceChat,
+}: {
+  file: FileViewerSource;
+  imageEditRequestId?: string;
+  sourceChat?: ChatTarget;
+}) {
+  const kind = fileEntryPreviewKind(file.entry);
+  return kind === 'image' ? (
+    <FileImageViewer
+      file={file}
+      imageEditRequestId={imageEditRequestId}
+      key={`${file.entry.updatedAt}:${file.uri}`}
+      sourceChat={sourceChat}
+    />
+  ) : kind === 'document' || kind === 'audio' ? (
+    <FileDocumentViewer file={file} sourceChat={sourceChat} key={file.entry.id} />
+  ) : (
+    <FileTextViewer
+      file={file}
+      key={`${file.entry.updatedAt}:${file.uri}`}
+      kind={kind}
+      sourceChat={sourceChat}
+    />
   );
 }

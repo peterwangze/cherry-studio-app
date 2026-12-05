@@ -1,8 +1,9 @@
 import { createRef, type Ref, useImperativeHandle } from 'react';
+import { AppState, type AppStateStatus } from 'react-native';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import type { TranscriptSnapshot } from '@/frontend/appShell/conversation';
-import type { useDocumentExport } from '@/frontend/appShell/documentExport';
+import type { useDocumentExport } from '@/frontend/appShell/sharing';
 import type { AgentMessageView } from '@/shared/contracts/agent';
 import { sha256HexOfText } from '@/shared/utils/sha256';
 
@@ -16,9 +17,10 @@ const mockPrepare = jest.fn<Promise<TranscriptSnapshot>, [readonly string[], Abo
 const target: ChatShareTarget = {
   ref: { source: { kind: 'local' }, sessionId: 'session' },
   prepareSelection: mockPrepare,
+  readSelectableIds: async () => [],
 };
 
-jest.mock('@/frontend/appShell/documentExport', () => ({
+jest.mock('@/frontend/appShell/sharing', () => ({
   useDocumentExport: () => ({ open: mockOpen }),
 }));
 jest.mock('@cherrystudio/ui/components', () => ({
@@ -113,7 +115,7 @@ test.each([{ ids: ['answer'] }, { ids: ['answer', 'answer'] }])(
   },
 );
 
-test('the normal share flow retains expanded translations for every format and both thinking snapshots', async () => {
+test('the normal share flow retains expanded translations for every format and always excludes thinking', async () => {
   const answer = message('answer', 'assistant');
   answer.parts.unshift({ id: 'thought', type: 'reasoning', text: 'Thought', state: 'done' });
   mockPrepare.mockResolvedValueOnce({ messages: [answer] });
@@ -131,9 +133,8 @@ test('the normal share flow retains expanded translations for every format and b
   const request = mockOpen.mock.calls[0][0];
   expect(request.allowedFormats).toEqual(['image', 'html', 'markdown']);
   expect(JSON.stringify(request.input)).toContain('译文');
-  expect(JSON.stringify(request.input)).toContain('Thought');
-  expect(JSON.stringify(request.option?.uncheckedInput)).toContain('译文');
-  expect(JSON.stringify(request.option?.uncheckedInput)).not.toContain('Thought');
+  expect(JSON.stringify(request.input)).not.toContain('Thought');
+  expect(request).not.toHaveProperty('option');
 });
 
 test('does not open the export after preparation was cancelled', async () => {
@@ -153,4 +154,102 @@ test('does not open the export after preparation was cancelled', async () => {
   await act(async () => finish({ messages: [message('answer', 'assistant')] }));
   expect(mockOpen).not.toHaveBeenCalled();
   expect(ref.current!.isSharing).toBe(false);
+});
+
+test('switching target aborts old share without letting stale settlement clear new isSharing', async () => {
+  let finishFirst!: (value: TranscriptSnapshot) => void;
+  let finishSecond!: (value: TranscriptSnapshot) => void;
+  let firstSignal!: AbortSignal;
+  mockPrepare
+    .mockImplementationOnce((_ids, signal) => {
+      firstSignal = signal;
+      return new Promise((resolve) => {
+        finishFirst = resolve;
+      });
+    })
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSecond = resolve;
+        }),
+    );
+
+  const nextTarget: ChatShareTarget = {
+    ...target,
+    ref: { source: { kind: 'local' }, sessionId: 'session-2' },
+  };
+  const ref = createRef<ShareChat>();
+  await act(async () => {
+    renderer = create(<Probe ref={ref} />);
+  });
+  act(() => ref.current!.shareChat(['answer']));
+  expect(ref.current!.isSharing).toBe(true);
+
+  act(() => renderer!.update(<Probe ref={ref} shareTarget={nextTarget} />));
+  expect(firstSignal.aborted).toBe(true);
+  expect(ref.current!.isSharing).toBe(false);
+
+  act(() => ref.current!.shareChat(['question']));
+  expect(ref.current!.isSharing).toBe(true);
+
+  await act(async () => finishFirst({ messages: [message('answer', 'assistant')] }));
+  expect(mockOpen).not.toHaveBeenCalled();
+  expect(ref.current!.isSharing).toBe(true);
+
+  await act(async () => finishSecond({ messages: [message('question', 'user')] }));
+  expect(mockOpen).toHaveBeenCalledTimes(1);
+  expect(ref.current!.isSharing).toBe(false);
+});
+
+test('backgrounding cancels preparing shares but keeps presenting shares open', async () => {
+  let appStateListener: ((state: AppStateStatus) => void) | undefined;
+  const subscribeSpy = jest
+    .spyOn(AppState, 'addEventListener')
+    .mockImplementation((_event, listener) => {
+      appStateListener = listener as (state: AppStateStatus) => void;
+      return { remove: jest.fn() };
+    });
+  try {
+    let finishPrepare!: (value: TranscriptSnapshot) => void;
+    let finishModal!: (value: 'closed') => void;
+    let prepareSignal!: AbortSignal;
+    mockPrepare.mockImplementationOnce((_ids, signal) => {
+      prepareSignal = signal;
+      return new Promise((resolve) => {
+        finishPrepare = resolve;
+      });
+    });
+    mockOpen.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishModal = resolve;
+        }),
+    );
+
+    const ref = createRef<ShareChat>();
+    await act(async () => {
+      renderer = create(<Probe ref={ref} />);
+    });
+
+    act(() => ref.current!.shareChat(['answer']));
+    expect(ref.current!.isSharing).toBe(true);
+    act(() => appStateListener?.('background'));
+    expect(prepareSignal.aborted).toBe(true);
+    expect(ref.current!.isSharing).toBe(false);
+
+    mockPrepare.mockResolvedValueOnce({ messages: [message('answer', 'assistant')] });
+    await act(async () => ref.current!.shareChat(['answer']));
+    expect(mockOpen).toHaveBeenCalledTimes(1);
+    expect(ref.current!.isSharing).toBe(true);
+
+    act(() => appStateListener?.('background'));
+    act(() => ref.current!.cancelShare());
+    expect(ref.current!.isSharing).toBe(true);
+
+    await act(async () => finishModal('closed'));
+    expect(ref.current!.isSharing).toBe(false);
+    void finishPrepare;
+  } finally {
+    subscribeSpy.mockRestore();
+  }
 });

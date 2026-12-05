@@ -4,11 +4,13 @@
  * unique index, cascades, FTS triggers), over a real migrated database.
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { v7 as uuidv7 } from 'uuid';
 
 import { subscribeDataApiChanges } from '@/backend/data/dataApiChanges';
+import { createTestDb, replaceMessageParts } from '@/backend/data/services/__tests__/_testDb';
+import { readAgentSessionToolOutputAsync } from '@/backend/data/services/utils/agentSessionMessageParts';
 import type {
   AgentErrorView,
   AgentInferenceSnapshotV1,
@@ -17,8 +19,13 @@ import type {
 } from '@/shared/contracts/agent';
 import { sha256HexOfText } from '@/shared/utils/sha256';
 
-import type { AgentSessionStore, FinalizeAssistantMessageInput } from '../AgentSessionStore';
-import { createSqliteStoreHarness } from './_sqliteStoreHarness';
+import type {
+  AgentSessionStore,
+  FinalizeAssistantMessageInput,
+  ReserveSubmissionInput,
+} from '../AgentSessionStore';
+import { SqliteAgentSessionStore } from '../SqliteAgentSessionStore';
+import { createSqliteStoreHarness, type SqliteStoreHarness } from './_sqliteStoreHarness';
 
 const INTERRUPTED: AgentErrorView = {
   code: 'INTERRUPTED',
@@ -54,6 +61,7 @@ type StoreHarness = {
   createEmptySession: (input: { agentId: string; name?: string }) => Promise<AgentSessionView>;
   /** Returns an agent id valid for Session creation under this adapter. */
   makeAgentId: () => Promise<string>;
+  seedModel: SqliteStoreHarness['seedModel'];
   raw: DatabaseSync;
   cleanup: () => void;
 };
@@ -85,6 +93,266 @@ describe('SqliteAgentSessionStore conformance', () => {
     harness.cleanup();
   });
 
+  test('saves sparse completed parts without indexing or changing recency until settlement', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const { turnId, assistantMessage } = await store.reserveSubmission({
+      ...messageIds(),
+      ...RESERVATION_FACTS,
+      sessionId: session.id,
+      userParts: [{ id: 'input-0', type: 'text', text: 'Question', state: 'done' }],
+    });
+    const input = { sessionId: session.id, messageId: assistantMessage.id, turnId };
+    const { raw } = harness;
+    const activity = raw.prepare('SELECT last_activity_at FROM agent_session WHERE id = ?');
+    const search = raw.prepare('SELECT searchable_text FROM agent_session_message WHERE id = ?');
+    const partRows = raw.prepare(
+      'SELECT id, seq, created_at, updated_at FROM agent_session_message_part WHERE message_id = ? ORDER BY seq',
+    );
+    const reservedActivity = Date.parse(assistantMessage.createdAt);
+    raw.exec(`
+      CREATE TEMP TABLE observed_writes (field TEXT NOT NULL);
+      CREATE TEMP TRIGGER observe_search AFTER UPDATE OF searchable_text ON agent_session_message
+        BEGIN INSERT INTO observed_writes VALUES ('searchable_text'); END;
+      CREATE TEMP TRIGGER observe_activity AFTER UPDATE OF last_activity_at ON agent_session
+        BEGIN INSERT INTO observed_writes VALUES ('last_activity_at'); END;
+    `);
+    const observedWrites = raw.prepare('SELECT field FROM observed_writes ORDER BY rowid');
+    const notices = jest.fn();
+    const unsubscribe = subscribeDataApiChanges(notices);
+    const prefix = { id: 'text-0', type: 'text', state: 'done', text: 'Draft' } as const;
+    const middle = { id: 'text-1', type: 'text', state: 'done', text: 'Second' } as const;
+    const tail = { id: 'text-2', type: 'text', state: 'done', text: 'Third' } as const;
+    const obsolete = { id: 'text-4', type: 'text', state: 'done', text: 'Obsolete' } as const;
+    try {
+      await store.saveCompletedMessageParts({
+        ...input,
+        entries: [
+          { seq: 2, part: tail },
+          { seq: 0, part: prefix },
+        ],
+        updatedAt: 10,
+      });
+      expect(partRows.all(input.messageId)).toMatchObject([{ seq: 0 }, { seq: 2 }]);
+      raw
+        .prepare("UPDATE agent_session_message SET status = 'streaming' WHERE id = ?")
+        .run(input.messageId);
+      await store.saveCompletedMessageParts({
+        ...input,
+        entries: [
+          { seq: 1, part: middle },
+          { seq: 4, part: obsolete },
+        ],
+        updatedAt: 20,
+      });
+      const [firstRow, middleRow, tailRow] = partRows.all(input.messageId);
+      expect((await store.getMessage(session.id, input.messageId))?.parts).toEqual([
+        prefix,
+        middle,
+        tail,
+        obsolete,
+      ]);
+      expect(search.get(input.messageId)).toEqual({ searchable_text: '' });
+      expect(activity.get(session.id)).toEqual({ last_activity_at: reservedActivity });
+      expect(observedWrites.all()).toEqual([]);
+      expect(notices).not.toHaveBeenCalled();
+
+      const edited = { ...prefix, text: '**First**' };
+      const final = { ...prefix, id: 'text-3', text: 'Fourth' };
+      const completedAt = reservedActivity + 100;
+      const settled = await store.finalizeAssistantMessage({
+        assistantMessageId: input.messageId,
+        turnId,
+        status: 'success',
+        parts: [edited, middle, tail, final],
+        usage: null,
+        error: null,
+        contextCheckpoint: null,
+        runtimeStats: { runtimeTiming: terminalTiming(completedAt) },
+      });
+      expect((await store.getMessage(session.id, input.messageId))?.parts).toEqual([
+        edited,
+        middle,
+        tail,
+        final,
+      ]);
+      expect(partRows.all(input.messageId)).toEqual([
+        { ...firstRow, seq: 0, created_at: 10, updated_at: Date.parse(settled.updatedAt) },
+        { ...middleRow, seq: 1, created_at: 20, updated_at: 20 },
+        { ...tailRow, seq: 2, created_at: 10, updated_at: 10 },
+        {
+          id: expect.any(String),
+          seq: 3,
+          created_at: Date.parse(settled.updatedAt),
+          updated_at: Date.parse(settled.updatedAt),
+        },
+      ]);
+      expect(search.get(input.messageId)).toEqual({
+        searchable_text: 'First\nSecond\nThird\nFourth',
+      });
+      expect(activity.get(session.id)).toEqual({ last_activity_at: completedAt });
+      expect(observedWrites.all()).toEqual([
+        { field: 'searchable_text' },
+        { field: 'last_activity_at' },
+      ]);
+      expect(notices).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test.each(['success', 'error', 'cancelled', 'interrupted'] as const)(
+    'ignores a late completed-part write for a %s assistant',
+    async (status) => {
+      const session = await harness.createEmptySession({ agentId });
+      const { turnId, assistantMessage } = await settleTurn(store, session.id, 'Original');
+      const { id: messageId } = assistantMessage;
+      harness.raw
+        .prepare('UPDATE agent_session_message SET status = ? WHERE id = ?')
+        .run(status, messageId);
+      const before = await store.getMessage(session.id, messageId);
+      await store.saveCompletedMessageParts({
+        sessionId: session.id,
+        messageId,
+        turnId,
+        entries: [{ seq: 0, part: { id: 'text-1', type: 'text', state: 'done', text: 'Late' } }],
+        updatedAt: 100,
+      });
+      expect(await store.getMessage(session.id, messageId)).toEqual(before);
+    },
+  );
+
+  test('ignores completed-part writes with a stale turn or a missing or wrong owner', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const { turnId, assistantMessage, userMessage } = await settleTurn(
+      store,
+      session.id,
+      'Original',
+    );
+    const retry = await store.reserveRetry({
+      sessionId: session.id,
+      assistantMessageId: assistantMessage.id,
+      userMessageId: userMessage.id,
+      userParts: userMessage.parts,
+      assistantParts: [],
+      ...RESERVATION_FACTS,
+    });
+    const input = {
+      sessionId: session.id,
+      messageId: assistantMessage.id,
+      turnId: retry.turnId,
+      entries: [{ seq: 0, part: { id: 'input-0', type: 'text', state: 'done', text: 'Late' } }],
+      updatedAt: 100,
+    } as const;
+    harness.raw
+      .prepare("UPDATE agent_session_message SET status = 'pending' WHERE id = ?")
+      .run(userMessage.id);
+    for (const invalid of [
+      { turnId },
+      { sessionId: uuidv7() },
+      { messageId: uuidv7() },
+      { messageId: userMessage.id },
+    ]) {
+      await store.saveCompletedMessageParts({ ...input, ...invalid });
+    }
+    expect(await store.getMessage(session.id, assistantMessage.id)).toMatchObject({
+      status: 'pending',
+      parts: [],
+    });
+    expect((await store.getMessage(session.id, userMessage.id))?.parts).toEqual(userMessage.parts);
+  });
+
+  test('steered parent order survives context rebuild, repeated reconciliation and conversation forks', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const original = await settleTurn(store, session.id, 'Original');
+    const waiting = await settleTurn(store, session.id, 'Waiting');
+    const guided = await settleTurn(store, session.id, 'Guided');
+    const inputs = [
+      {
+        userMessageId: waiting.userMessage.id,
+        assistantMessageId: waiting.assistantMessage.id,
+        parentMessageId: guided.assistantMessage.id,
+      },
+      {
+        userMessageId: guided.userMessage.id,
+        assistantMessageId: guided.assistantMessage.id,
+        parentMessageId: original.assistantMessage.id,
+      },
+    ];
+    expect(
+      await store.syncInputParents(session.id, inputs, {
+        from: guided.assistantMessage.id,
+        to: waiting.assistantMessage.id,
+      }),
+    ).toBe(true);
+    expect(
+      await store.syncInputParents(session.id, inputs, {
+        from: guided.assistantMessage.id,
+        to: waiting.assistantMessage.id,
+      }),
+    ).toBe(false);
+    const expected = [original, guided, waiting].flatMap((turn) => [
+      turn.userMessage.id,
+      turn.assistantMessage.id,
+    ]);
+    expect((await store.listMessages(session.id)).map((row) => row.id)).toEqual(expected);
+    expect((await store.getSession(session.id))?.activeNodeId).toBe(waiting.assistantMessage.id);
+    const context = await store.loadRuntimeTurnContext(session.id, guided.turnId);
+    expect(context.history.map((row) => row.id)).toEqual([
+      waiting.userMessage.id,
+      waiting.assistantMessage.id,
+    ]);
+    const fork = await store.forkSession({
+      sessionId: session.id,
+      fromMessageId: waiting.assistantMessage.id,
+    });
+    expect(fork.status).toBe('forked');
+    if (fork.status === 'forked') {
+      expect((await store.listMessages(fork.session.id)).map((row) => row.parts)).toEqual(
+        (await store.listMessages(session.id)).map((row) =>
+          row.parts.map((part) => ({ ...part, id: expect.any(String) })),
+        ),
+      );
+    }
+  });
+
+  test('relationship repair preserves selection unless the explicitly expected queue tail is still selected', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const original = await settleTurn(store, session.id, 'Original');
+    const waiting = await settleTurn(store, session.id, 'Waiting');
+    const guided = await settleTurn(store, session.id, 'Guided');
+    const inputs = [
+      {
+        userMessageId: guided.userMessage.id,
+        assistantMessageId: guided.assistantMessage.id,
+        parentMessageId: original.assistantMessage.id,
+      },
+      {
+        userMessageId: waiting.userMessage.id,
+        assistantMessageId: waiting.assistantMessage.id,
+        parentMessageId: guided.assistantMessage.id,
+      },
+    ];
+    await store.syncInputParents(session.id, inputs);
+    expect((await store.getSession(session.id))?.activeNodeId).toBe(guided.assistantMessage.id);
+    // A user chooses another answer while native reconciliation is pending.
+    await harness.raw
+      .prepare('UPDATE agent_session SET active_node_id = ? WHERE id = ?')
+      .run(original.assistantMessage.id, session.id);
+    await store.syncInputParents(session.id, inputs, {
+      from: guided.assistantMessage.id,
+      to: waiting.assistantMessage.id,
+    });
+    expect((await store.getSession(session.id))?.activeNodeId).toBe(original.assistantMessage.id);
+    expect(
+      (await store.listMessages(session.id, waiting.assistantMessage.id)).map((row) => row.id),
+    ).toEqual(
+      [original, guided, waiting].flatMap((turn) => [
+        turn.userMessage.id,
+        turn.assistantMessage.id,
+      ]),
+    );
+  });
+
   test('editing an answer commits text, search and revision together while clearing stale translation and context', async () => {
     const session = await harness.createEmptySession({ agentId });
     const previous = await settleTurn(store, session.id, 'Earlier');
@@ -111,6 +379,9 @@ describe('SqliteAgentSessionStore conformance', () => {
         }),
         answer.assistantMessage.id,
       );
+    const partId = harness.raw
+      .prepare('SELECT id FROM agent_session_message_part WHERE message_id = ?')
+      .get(answer.assistantMessage.id);
     const original = await store.getMessage(session.id, answer.assistantMessage.id);
     const result = await store.editMessage({
       sessionId: session.id,
@@ -126,6 +397,16 @@ describe('SqliteAgentSessionStore conformance', () => {
     ]);
     expect(saved?.translations).toBeUndefined();
     expect(saved?.stats).toEqual(original?.stats);
+    expect(
+      harness.raw
+        .prepare('SELECT id FROM agent_session_message_part WHERE message_id = ?')
+        .get(answer.assistantMessage.id),
+    ).toEqual(partId);
+    expect(
+      harness.raw
+        .prepare('SELECT pos, reply_id FROM agent_session_message WHERE id = ?')
+        .get(answer.assistantMessage.id),
+    ).toEqual({ pos: 4, reply_id: answer.userMessage.id });
     expect(saved?.turnId).toBe(original?.turnId);
     expect(await store.getRuntimeRevision(session.id)).toBe(1);
     expect((await store.getLatestContextCheckpoint(session.id))?.checkpoint).toEqual(checkpoint);
@@ -470,7 +751,15 @@ describe('SqliteAgentSessionStore conformance', () => {
         const row = harness.raw
           .prepare('SELECT data FROM agent_session_message WHERE id = ?')
           .get(message.id)!;
-        expect(JSON.parse(row.data as string)).toEqual({ parts: message.parts });
+        expect(JSON.parse(row.data as string)).toEqual({});
+        expect(
+          harness.raw
+            .prepare(
+              'SELECT payload FROM agent_session_message_part WHERE message_id = ? ORDER BY seq',
+            )
+            .all(message.id)
+            .map(({ payload }) => JSON.parse(payload as string)),
+        ).toEqual(message.parts);
       }
     }
     await expect(
@@ -532,11 +821,13 @@ describe('SqliteAgentSessionStore conformance', () => {
         ...RESERVATION_FACTS,
         agentId,
         ...(withWorkspace ? { workspaceFolderId: folderId } : {}),
+        sessionModelId: MODEL_ID,
         userParts: [{ id: 'input-0', type: 'text', text: 'Hello.', state: 'done' }],
       });
 
       expect(reserved.session.id).toBe(ids.sessionId);
       expect(reserved.session.workspaceFolderId ?? null).toBe(withWorkspace ? folderId : null);
+      expect(reserved.session.model).toBe(MODEL_ID);
       expect(reserved.userMessage.id).toBe(ids.userMessageId);
       expect(reserved.assistantMessage.id).toBe(ids.assistantMessageId);
       expect(await store.getSession(reserved.session.id)).toEqual(reserved.session);
@@ -548,6 +839,109 @@ describe('SqliteAgentSessionStore conformance', () => {
       expect(reserved.assistantMessage.sessionId).toBe(reserved.session.id);
     },
   );
+
+  test('reserveInitialSubmission validates sessionModelId pool membership and drops unregistered models', async () => {
+    const unmanagedAgentId = agentId;
+    const managedAgentId = await harness.makeAgentId();
+    harness.raw
+      .prepare('UPDATE agent SET managed_remote_id = ?, allowed_model_ids = ? WHERE id = ?')
+      .run('remote-1', JSON.stringify([MODEL_ID]), managedAgentId);
+
+    const allowed = await store.reserveInitialSubmission({
+      sessionId: uuidv7(),
+      ...messageIds(),
+      ...RESERVATION_FACTS,
+      agentId: managedAgentId,
+      sessionModelId: MODEL_ID,
+      userParts: [{ id: 'input-0', type: 'text', text: 'Allowed.', state: 'done' }],
+    });
+    expect(allowed.session.model).toBe(MODEL_ID);
+
+    await expect(
+      store.reserveInitialSubmission({
+        sessionId: uuidv7(),
+        ...messageIds(),
+        ...RESERVATION_FACTS,
+        agentId: managedAgentId,
+        sessionModelId: 'mock-provider::disallowed',
+        userParts: [{ id: 'input-0', type: 'text', text: 'Disallowed.', state: 'done' }],
+      }),
+    ).rejects.toMatchObject({ view: { code: 'CAPABILITY_UNSUPPORTED' } });
+
+    const dropped = await store.reserveInitialSubmission({
+      sessionId: uuidv7(),
+      ...messageIds(),
+      ...RESERVATION_FACTS,
+      agentId: unmanagedAgentId,
+      sessionModelId: 'mock-provider::unregistered',
+      userParts: [{ id: 'input-0', type: 'text', text: 'Unregistered.', state: 'done' }],
+    });
+    expect(dropped.session.model).toBeUndefined();
+
+    await expect(
+      store.reserveInitialSubmission({
+        sessionId: uuidv7(),
+        ...messageIds(),
+        ...RESERVATION_FACTS,
+        agentId: 'missing-agent',
+        sessionModelId: MODEL_ID,
+        userParts: [{ id: 'input-0', type: 'text', text: 'Missing agent.', state: 'done' }],
+      }),
+    ).rejects.toMatchObject({ view: { code: 'AGENT_NOT_FOUND' } });
+  });
+
+  test('rejects a prepared reply withdrawn before the reservation commits', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const original = await settleTurn(store, session.id, 'Original question');
+    const allowedModelId = 'mock-provider::allowed';
+    harness.seedModel(allowedModelId);
+    // The prepared model remains registered and can still be used by other Agents.
+    harness.raw
+      .prepare('UPDATE agent SET managed_remote_id = ?, allowed_model_ids = ? WHERE id = ?')
+      .run('remote-1', JSON.stringify([allowedModelId]), agentId);
+    const withdrawnError = { view: { code: 'CAPABILITY_UNSUPPORTED' } };
+    const parallel: Omit<ReserveSubmissionInput, 'sessionId'> = {
+      ...messageIds(),
+      modelId: allowedModelId,
+      inferenceSnapshot: {
+        ...INFERENCE_SNAPSHOT,
+        model: { ...INFERENCE_SNAPSHOT.model, uniqueModelId: allowedModelId, modelId: 'allowed' },
+      },
+      userParts: original.userMessage.parts,
+      additionalReplies: [{ ...RESERVATION_FACTS, assistantMessageId: uuidv7() }],
+    };
+    const newSessionId = uuidv7();
+    await expect(
+      store.reserveInitialSubmission({ ...parallel, sessionId: newSessionId, agentId }),
+    ).rejects.toMatchObject(withdrawnError);
+    expect(await store.getSession(newSessionId)).toBeNull();
+
+    await expect(
+      store.reserveSubmission({ ...parallel, sessionId: session.id }),
+    ).rejects.toMatchObject(withdrawnError);
+    await expect(
+      store.reserveAnswer({
+        ...RESERVATION_FACTS,
+        sessionId: session.id,
+        userMessageId: original.userMessage.id,
+        assistantMessageId: uuidv7(),
+      }),
+    ).rejects.toMatchObject(withdrawnError);
+    await expect(
+      store.reserveRetry({
+        ...RESERVATION_FACTS,
+        sessionId: session.id,
+        userMessageId: original.userMessage.id,
+        assistantMessageId: original.assistantMessage.id,
+        userParts: original.userMessage.parts,
+        assistantParts: [],
+      }),
+    ).rejects.toMatchObject(withdrawnError);
+    expect((await store.listMessages(session.id)).map(({ id }) => id)).toEqual([
+      original.userMessage.id,
+      original.assistantMessage.id,
+    ]);
+  });
 
   test('conversation activity advances the Session row timestamp', async () => {
     const reservationTime = 2_000_000_001_000;
@@ -713,6 +1107,86 @@ describe('SqliteAgentSessionStore conformance', () => {
     ]);
   });
 
+  test('loads unique dispatch receipts from the selected branch and preserves their local owner across forks', async () => {
+    const session = await harness.createEmptySession({ agentId });
+    const receipt = (
+      id: string,
+      connectionId: string,
+      sessionId: string,
+      capabilityId = 'desktop_dispatch_task',
+    ) => ({
+      id,
+      type: 'dynamic-tool' as const,
+      toolCallId: id,
+      toolRef: { source: 'builtin' as const, capabilityId },
+      toolName: capabilityId,
+      title: 'Dispatch task to desktop',
+      state: 'output-available' as const,
+      input: {},
+      output: {
+        value: { status: 'dispatched', connectionId, sessionId, localSessionId: session.id },
+        artifacts: [],
+      },
+    });
+    const storeTurn = async (parts: AgentMessagePart[]) => {
+      const reserved = await store.reserveSubmission({
+        ...messageIds(),
+        ...RESERVATION_FACTS,
+        sessionId: session.id,
+        userParts: [{ id: 'input-0', type: 'text', text: 'Delegate.', state: 'done' }],
+      });
+      await store.finalizeAssistantMessage({
+        assistantMessageId: reserved.assistantMessage.id,
+        status: 'success',
+        parts,
+        usage: null,
+        error: null,
+        contextCheckpoint: null,
+        runtimeStats: { runtimeTiming: terminalTiming() },
+      });
+      return reserved.assistantMessage.id;
+    };
+    const anchor = await storeTurn([receipt('first', 'pc', 'a'), receipt('duplicate', 'pc', 'a')]);
+    const pendingAnchor = await storeTurn([
+      receipt('second', 'pc', 'b'),
+      receipt('other-pc', 'pc-2', 'a'),
+      receipt('blank', 'pc', ' '),
+      {
+        ...receipt('pending', 'pc', ''),
+        output: {
+          value: {
+            status: 'pending_confirmation',
+            connectionId: 'pc',
+            draftId: 'pending-draft',
+            operationId: 'pending-op',
+            localSessionId: session.id,
+          },
+          artifacts: [],
+        },
+      },
+      receipt('other-tool', 'pc', 'x', 'read_file'),
+    ]);
+    expect(await store.loadDispatchedDesktopSessions(session.id)).toEqual([
+      { connectionId: 'pc', sessionId: 'a' },
+      { connectionId: 'pc', sessionId: 'b' },
+      { connectionId: 'pc-2', sessionId: 'a' },
+      { connectionId: 'pc', draftId: 'pending-draft', operationId: 'pending-op' },
+    ]);
+    expect(await store.loadDispatchedDesktopSessions(session.id, anchor)).toEqual([
+      { connectionId: 'pc', sessionId: 'a' },
+    ]);
+    expect(await store.loadDispatchedDesktopSessions(session.id, null)).toEqual([]);
+    const fork = await store.forkSession({ sessionId: session.id, fromMessageId: anchor });
+    if (fork.status !== 'forked') throw new Error(fork.status);
+    expect(await store.loadDispatchedDesktopSessions(fork.session.id)).toEqual([]);
+    const pendingFork = await store.forkSession({
+      sessionId: session.id,
+      fromMessageId: pendingAnchor,
+    });
+    if (pendingFork.status !== 'forked') throw new Error(pendingFork.status);
+    expect(await store.loadDispatchedDesktopSessions(pendingFork.session.id)).toEqual([]);
+  });
+
   test('fork remaps all copied quote sources and deletion preserves surviving snapshots', async () => {
     const session = await harness.createEmptySession({ agentId });
     const first = await store.reserveSubmission({
@@ -733,7 +1207,8 @@ describe('SqliteAgentSessionStore conformance', () => {
     const fields = {
       quotes: [
         { id: 'q', sourceMessageId: first.assistantMessage.id, text: 'Original answer' },
-      ] as [{ id: string; sourceMessageId: string; text: string }],
+        { id: 'q2', sourceMessageId: first.assistantMessage.id, text: 'Another selection' },
+      ] as { id: string; sourceMessageId: string; text: string }[],
       quoteAuthor: { role: 'assistant' as const },
     };
     const second = await store.reserveSubmission({
@@ -758,7 +1233,7 @@ describe('SqliteAgentSessionStore conformance', () => {
     if (fork.status !== 'forked') throw new Error(fork.status);
     const copy = await store.listMessages(fork.session.id);
     expect(copy[2].parts[0]).toMatchObject({
-      quotes: [{ ...fields.quotes[0], sourceMessageId: copy[1].id }],
+      quotes: fields.quotes.map((quote) => ({ ...quote, sourceMessageId: copy[1].id })),
       quoteAuthor: fields.quoteAuthor,
     });
     expect(await store.getMessage(fork.session.id, first.assistantMessage.id)).toBeNull();
@@ -866,11 +1341,27 @@ describe('SqliteAgentSessionStore conformance', () => {
     // Without an override the fork inherits the conversation's name; any
     // derived wording is the client's to compose, not the store's.
     expect(fork.name).toBe('Maths');
-    expect(fork.isNameManuallyEdited).toBe(true);
+    expect(fork.isNameManuallyEdited).toBe(false);
     expect(fork.forkedFromSessionId).toBe(source.id);
     expect(await store.getSession(fork.id)).toEqual(fork);
 
     const copied = await store.listMessages(fork.id);
+    expect(
+      harness.raw.prepare('SELECT last_pos FROM agent_session WHERE id = ?').get(fork.id),
+    ).toEqual({ last_pos: 4 });
+    expect(
+      harness.raw
+        .prepare(
+          'SELECT pos, reply_id FROM agent_session_message WHERE session_id = ? ORDER BY pos',
+        )
+        .all(fork.id),
+    ).toEqual([
+      { pos: 1, reply_id: null },
+      { pos: 2, reply_id: copied[0].id },
+      { pos: 3, reply_id: null },
+      { pos: 4, reply_id: copied[2].id },
+    ]);
+
     expect(result.messageCopies).toEqual(
       copied.map((message, index) => ({
         source: { id: original[index].id, turnId: original[index].turnId },
@@ -890,9 +1381,11 @@ describe('SqliteAgentSessionStore conformance', () => {
       'success',
       'success',
     ]);
-    // Rule 3: copied history keeps its parts verbatim, tool records included.
+    // Rule 3: copied history keeps content and assigns new part identities.
     expect(copied.map((message) => message.parts)).toEqual(
-      original.slice(0, 4).map((message) => message.parts),
+      original
+        .slice(0, 4)
+        .map((message) => message.parts.map((part) => ({ ...part, id: expect.any(String) }))),
     );
     // Historical facts travel with the copy.
     expect(copied[1]?.stats).toMatchObject({ inputTokens: 1, outputTokens: 2, totalTokens: 3 });
@@ -1240,6 +1733,17 @@ describe('SqliteAgentSessionStore conformance', () => {
       runtimeStats: { runtimeTiming: terminalTiming() },
     });
 
+    expect(
+      harness.raw
+        .prepare(
+          'SELECT id, pos, reply_id FROM agent_session_message WHERE session_id = ? AND pos >= 3 ORDER BY pos',
+        )
+        .all(session.id),
+    ).toEqual([
+      { id: latest.userMessage.id, pos: 3, reply_id: null },
+      { id: latest.assistantMessage.id, pos: 4, reply_id: latest.userMessage.id },
+    ]);
+
     // A retry reissues the pair's turn id in place, so the id the transcript
     // now carries is the only one that addresses those rows.
     expect(await store.deleteTurn({ sessionId: session.id, turnId: latest.turnId })).toEqual({
@@ -1425,7 +1929,10 @@ describe('SqliteAgentSessionStore conformance', () => {
     if (fork.status !== 'forked') throw new Error(fork.status);
     expect(
       (await store.listMessages(fork.session.id)).find((message) => message.role === 'assistant'),
-    ).toMatchObject({ status: 'success', parts: finalized.parts });
+    ).toMatchObject({
+      status: 'success',
+      parts: finalized.parts.map((part) => ({ ...part, id: expect.any(String) })),
+    });
 
     const retried = await store.reserveRetry({
       ...RESERVATION_FACTS,
@@ -1525,6 +2032,308 @@ describe('SqliteAgentSessionStore database guarantees', () => {
     harness.cleanup();
   });
 
+  test('keeps copied tool output after source deletion and cascades output and part rows', async () => {
+    const { store, raw } = harness;
+    const session = await harness.createEmptySession({ agentId: await harness.makeAgentId() });
+    const source = await store.reserveSubmission({
+      ...messageIds(),
+      ...RESERVATION_FACTS,
+      sessionId: session.id,
+      userParts: [{ id: 'question', type: 'text', text: 'Run tool', state: 'done' }],
+    });
+    const receipt = {
+      id: 'source-part',
+      type: 'dynamic-tool',
+      toolCallId: 'call',
+      toolRef: { source: 'builtin', capabilityId: 'run_js' },
+      toolName: 'run_js',
+      title: 'Run JS',
+      state: 'output-available',
+      output: { value: 'x'.repeat(40_000), artifacts: [] },
+    } satisfies AgentMessagePart;
+    await store.finalizeAssistantMessage({
+      assistantMessageId: source.assistantMessage.id,
+      status: 'success',
+      parts: [receipt],
+      usage: null,
+      error: null,
+      contextCheckpoint: null,
+      runtimeStats: { runtimeTiming: terminalTiming() },
+    });
+    const fork = await store.forkSession({
+      sessionId: session.id,
+      fromMessageId: source.assistantMessage.id,
+    });
+    if (fork.status !== 'forked') throw new Error('Expected a fork');
+    const forkId = fork.session.id;
+    const forkAnswer = fork.messageCopies.find(
+      ({ source: copied }) => copied.id === source.assistantMessage.id,
+    )!.target;
+    const forkPart = raw
+      .prepare('SELECT id, payload FROM agent_session_message_part WHERE message_id = ?')
+      .get(forkAnswer.id)!;
+    const payload = JSON.parse(forkPart.payload as string);
+    expect(payload.id).toBe(forkPart.id);
+    expect(payload.id).not.toBe(receipt.id);
+    expect(payload.output.$deferredToolResult).toMatchObject({
+      sessionId: forkId,
+      messageId: forkAnswer.id,
+      partId: forkPart.id,
+    });
+    expect(await store.deleteSession(session.id)).toBe(true);
+    expect(await store.getMessage(forkId, forkAnswer.id)).toMatchObject({
+      parts: [{ ...receipt, id: forkPart.id }],
+    });
+    expect(raw.prepare('SELECT DISTINCT session_id FROM agent_session_message_part').all()).toEqual(
+      [{ session_id: forkId }],
+    );
+    expect(raw.prepare('SELECT session_id FROM agent_session_tool_output').all()).toEqual([
+      { session_id: forkId },
+    ]);
+    await expect(
+      store.deleteTurn({ sessionId: forkId, turnId: forkAnswer.turnId! }),
+    ).resolves.toMatchObject({ status: 'deleted' });
+    expect(raw.prepare('SELECT count(*) AS count FROM agent_session_message_part').get()).toEqual({
+      count: 0,
+    });
+    expect(raw.prepare('SELECT count(*) AS count FROM agent_session_tool_output').get()).toEqual({
+      count: 0,
+    });
+    expect(raw.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  });
+
+  test('queries referenced files using the session, part type and message index', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const { dbService } = createTestDb(sqlite);
+      const connection = dbService.getSqlite();
+      const getAllAsync = jest.fn(async (query: string, params: SQLInputValue[]) => {
+        const plan = sqlite
+          .prepare(`EXPLAIN QUERY PLAN ${query}`)
+          .all(...params)
+          .map(({ detail }) => detail)
+          .join('\n');
+        expect(plan).toMatch(
+          /SEARCH part USING (?:COVERING )?INDEX agent_session_message_part_session_type_msg_idx/,
+        );
+        expect(plan).not.toMatch(/SCAN (?:agent_session_message(?:_part)?|message|part)(?:\s|$)/);
+        return [];
+      });
+      jest
+        .spyOn(dbService, 'getSqlite')
+        .mockReturnValue({ ...connection, getAllAsync } as unknown as typeof connection);
+      await expect(
+        new SqliteAgentSessionStore(dbService).listReferencedFileEntryIds('session'),
+      ).resolves.toEqual([]);
+      expect(getAllAsync).toHaveBeenCalledTimes(1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test('gates all async store reads through a single non-nested DbService.withRead boundary', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const { dbService } = createTestDb(sqlite);
+      sqlite.exec(`
+        INSERT INTO agent (id, name, order_key, created_at, updated_at)
+        VALUES ('agent-1', 'Agent', 'a0', 1, 1);
+        INSERT INTO agent_session (
+          id, agent_id, name, is_name_manually_edited, last_activity_at, created_at, updated_at, active_node_id
+        ) VALUES ('session', 'agent-1', '', 0, 1, 1, 1, 'm2');
+        INSERT INTO agent_session_message (
+          id, session_id, parent_id, turn_id, role, data, status, created_at, updated_at
+        ) VALUES
+          ('m1', 'session', NULL, 't1', 'user', '{}', 'success', 10, 10),
+          ('m2', 'session', 'm1', 't1', 'assistant', '{}', 'success', 20, 20);
+      `);
+      replaceMessageParts(sqlite, 'm1', [
+        { id: 'u1', type: 'text', text: 'Question', state: 'done' },
+      ]);
+      replaceMessageParts(sqlite, 'm2', [
+        { id: 'r1', type: 'reasoning', text: 'Thought', state: 'done' },
+        {
+          id: 'f1',
+          type: 'file',
+          fileEntryId: INPUT_FILE_ID,
+          mediaType: 'text/plain',
+          purpose: 'artifact',
+        },
+        { id: 'a1', type: 'text', text: 'Answer', state: 'done' },
+      ]);
+      const originalWithRead = dbService.withRead;
+      let depth = 0;
+      const withRead = jest
+        .spyOn(dbService, 'withRead')
+        .mockImplementation(async (callback, signal) => {
+          depth += 1;
+          if (depth > 1) throw new Error('Nested DbService.withRead call');
+          try {
+            return await originalWithRead(callback, signal);
+          } finally {
+            depth -= 1;
+          }
+        });
+      const getSqlite = jest.spyOn(dbService, 'getSqlite');
+      const store = new SqliteAgentSessionStore(dbService);
+
+      const context = await store.loadRuntimeTurnContext('session', null, undefined, {
+        includeReferencedFiles: true,
+      });
+      expect(context.history.map((message) => message.id)).toEqual(['m1', 'm2']);
+      expect(context.referencedFileEntryIds).toEqual([INPUT_FILE_ID]);
+      await store.listReferencedFileEntryIds('session');
+      await store.readToolOutput({
+        sessionId: 'session',
+        messageId: 'm2',
+        toolCallId: 'missing',
+      });
+      await store.readReasoningParts('session', 'm2');
+      await store.loadSkillActivations('session');
+      await store.loadWorkflowLoads('session');
+      await store.loadDispatchedDesktopSessions('session');
+      await store.getLatestContextCheckpoint('session');
+
+      expect(withRead).toHaveBeenCalledTimes(8);
+      expect(getSqlite).toHaveBeenCalledTimes(8);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test('hydrates multipart tool results and only rewrites changed output rows', async () => {
+    const { store, raw } = harness;
+    const session = await harness.createEmptySession({ agentId: await harness.makeAgentId() });
+    const reserved = await store.reserveSubmission({
+      ...messageIds(),
+      ...RESERVATION_FACTS,
+      sessionId: session.id,
+      userParts: [{ id: 'input', type: 'text', text: 'Run tool', state: 'done' }],
+    });
+    const messageId = reserved.assistantMessage.id;
+    const planning: AgentMessagePart = {
+      id: 'plan',
+      type: 'reasoning',
+      text: 'full plan',
+      state: 'done',
+    };
+    const receipt: Extract<AgentMessagePart, { type: 'dynamic-tool' }> = {
+      id: 'receipt',
+      type: 'dynamic-tool',
+      toolCallId: 'same-call',
+      toolRef: { source: 'builtin', capabilityId: 'run_js' },
+      toolName: 'run_js',
+      title: 'Run JS',
+      state: 'output-available',
+      output: {
+        value: { status: 'ok', output: '🧪'.repeat(550_000) },
+        artifacts: [
+          {
+            kind: 'created',
+            ref: { kind: 'managed-file', fileEntryId: ARTIFACT_FILE_ID },
+            name: 'report',
+            mediaType: 'text/plain',
+          },
+        ],
+        mcpSource: { serverId: 'server', connectionKey: `remote:${'a'.repeat(64)}` },
+        mcpApp: {
+          serverId: 'server',
+          connectionKey: `remote:${'a'.repeat(64)}`,
+          toolName: 'run_js',
+          resourceUri: 'ui://receipt',
+        },
+      },
+    };
+    const otherReceipt = {
+      ...receipt,
+      id: 'other',
+      output: { value: '另'.repeat(12_000), artifacts: [] },
+    };
+    const smallReceipt = {
+      ...receipt,
+      id: 'small',
+      toolCallId: 'small',
+      output: { value: 'inline', artifacts: [] },
+    };
+    const settle = (parts: AgentMessagePart[]) =>
+      store.finalizeAssistantMessage({
+        assistantMessageId: messageId,
+        status: 'success',
+        parts,
+        usage: null,
+        error: null,
+        contextCheckpoint: null,
+        runtimeStats: { runtimeTiming: terminalTiming() },
+      });
+    const parts = [planning, receipt, otherReceipt, smallReceipt];
+    await settle(parts);
+    const selectOutputs = () =>
+      raw
+        .prepare(`
+      SELECT part_id AS partId, updated_at AS updatedAt FROM agent_session_tool_output ORDER BY part_id
+    `)
+        .all() as unknown as { partId: string; updatedAt: number }[];
+    const stored = selectOutputs();
+    const deferred = JSON.parse(
+      raw
+        .prepare('SELECT payload FROM agent_session_message_part WHERE message_id = ? AND seq = 1')
+        .get(messageId)!.payload as string,
+    ).output;
+    expect(deferred).toMatchObject({
+      artifacts: (receipt.output as Record<string, unknown>).artifacts,
+      mcpSource: (receipt.output as Record<string, unknown>).mcpSource,
+      mcpApp: (receipt.output as Record<string, unknown>).mcpApp,
+      summary: { status: 'ok' },
+    });
+    expect(stored).toHaveLength(2);
+    expect(stored[0].partId).not.toBe(stored[1].partId);
+    raw.exec('UPDATE agent_session_tool_output SET updated_at = 1');
+    // Move both receipts. Storage identities follow the parts and unchanged outputs keep timestamps.
+    await settle([otherReceipt, planning, receipt, smallReceipt]);
+    expect(selectOutputs()).toEqual(stored.map(({ partId }) => ({ partId, updatedAt: 1 })));
+    const sqlite = {
+      getAllAsync: async (sql: string, params: SQLInputValue[]) => {
+        const rows = raw.prepare(sql).all(...params);
+        expect(Buffer.byteLength(JSON.stringify(rows))).toBeLessThan(2 * 1024 * 1024);
+        return rows;
+      },
+    } as Parameters<typeof readAgentSessionToolOutputAsync>[0];
+    const lookup = { sessionId: session.id, messageId, toolCallId: 'same-call' };
+    await expect(
+      readAgentSessionToolOutputAsync(sqlite, { ...lookup, partId: stored[0].partId }),
+    ).resolves.toEqual(receipt.output);
+    await expect(
+      readAgentSessionToolOutputAsync(sqlite, { ...lookup, partId: stored[1].partId }),
+    ).resolves.toEqual(otherReceipt.output);
+    await expect(
+      readAgentSessionToolOutputAsync(sqlite, { ...lookup, toolCallId: 'small', partId: 'small' }),
+    ).resolves.toEqual(smallReceipt.output);
+    await expect(store.readToolOutput({ ...lookup, partId: stored[1].partId })).resolves.toEqual(
+      otherReceipt.output,
+    );
+    await expect(store.readToolOutput({ ...lookup, toolCallId: 'small' })).resolves.toEqual(
+      smallReceipt.output,
+    );
+    await expect(
+      store.readToolOutput({ ...lookup, toolCallId: 'missing' }),
+    ).resolves.toBeUndefined();
+    await expect(store.readToolOutput(lookup, AbortSignal.abort())).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(store.readReasoningParts(session.id, messageId)).resolves.toEqual([
+      { storageId: expect.any(String), seq: 1, part: planning },
+    ]);
+    const runtime = await store.loadRuntimeTurnContext(session.id, null);
+    expect(runtime.history[1].parts).toEqual([otherReceipt, planning, receipt, smallReceipt]);
+
+    const changed = { ...otherReceipt, output: { value: 'changed'.repeat(6000), artifacts: [] } };
+    await settle([changed]);
+    expect(selectOutputs()).toEqual([{ partId: stored[1].partId, updatedAt: expect.any(Number) }]);
+    expect(selectOutputs()[0].updatedAt).toBeGreaterThan(1);
+    await settle([smallReceipt]);
+    expect(selectOutputs()).toEqual([]);
+  });
+
   test('reads Skill activations only from app-issued receipts and user selections', async () => {
     const { store } = harness;
     const session = await harness.createEmptySession({ agentId: await harness.makeAgentId() });
@@ -1605,12 +2414,13 @@ describe('SqliteAgentSessionStore database guarantees', () => {
         parentId,
         `deep-turn-${Math.floor(index / 2)}`,
         index % 2 === 0 ? 'user' : 'assistant',
-        JSON.stringify({
-          parts: [{ id: 'text', type: 'text', text: 'deepdelete', state: 'done' }],
-        }),
+        '{}',
         index,
         index,
       );
+      replaceMessageParts(raw, id, [
+        { id: 'text', type: 'text', text: 'deepdelete', state: 'done' },
+      ]);
       parentId = id;
     }
     const matches = () =>
@@ -1646,9 +2456,7 @@ describe('SqliteAgentSessionStore database guarantees', () => {
       sessionId: session.id,
       userParts: [{ id: 'input', type: 'text', text: 'Hello', state: 'done' }],
     });
-    raw
-      .prepare('UPDATE agent_session_message SET data = ? WHERE id = ?')
-      .run(JSON.stringify({ parts: [{ id: 'future', type: 'future' }] }), reserved.userMessage.id);
+    replaceMessageParts(raw, reserved.userMessage.id, [{ id: 'future', type: 'future' }]);
     await expect(store.loadRuntimeTurnContext(session.id, null)).rejects.toThrow();
   });
 
@@ -1869,10 +2677,11 @@ describe('SqliteAgentSessionStore database guarantees', () => {
       sessionId: session.id,
       userParts: [{ id: 'input-0', type: 'text', text: 'first', state: 'done' }],
     });
-    const writeStreamingRow = raw.prepare(
-      "UPDATE agent_session_message SET data = ?, status = 'streaming' WHERE id = ?",
-    );
-    writeStreamingRow.run(JSON.stringify({ parts: streamingParts }), finalized.assistantMessage.id);
+    const writeStreamingRow = (id: string, parts: readonly unknown[]) => {
+      raw.prepare("UPDATE agent_session_message SET status = 'streaming' WHERE id = ?").run(id);
+      replaceMessageParts(raw, id, parts);
+    };
+    writeStreamingRow(finalized.assistantMessage.id, streamingParts);
     // An unsettled snapshot is skipped by the update trigger.
     expect(search('harbor')).toEqual([]);
     await store.finalizeAssistantMessage({
@@ -1893,12 +2702,9 @@ describe('SqliteAgentSessionStore database guarantees', () => {
       sessionId: session.id,
       userParts: [{ id: 'input-1', type: 'text', text: 'second', state: 'done' }],
     });
-    writeStreamingRow.run(
-      JSON.stringify({
-        parts: [{ id: 't-2', type: 'text', text: 'violet lantern', state: 'streaming' }],
-      }),
-      interrupted.assistantMessage.id,
-    );
+    writeStreamingRow(interrupted.assistantMessage.id, [
+      { id: 't-2', type: 'text', text: 'violet lantern', state: 'streaming' },
+    ]);
     expect(search('lantern')).toEqual([]);
     await store.finalizeAssistantMessage({
       assistantMessageId: interrupted.assistantMessage.id,
@@ -1949,6 +2755,64 @@ describe('SqliteAgentSessionStore database guarantees', () => {
     // Activity rewinds to the newest surviving row: a deleted turn is not
     // activity, and Session list ordering is recency.
     expect(readActivity()).toBe(keptActivity);
+  });
+
+  test('deletion uses surviving completion times when parallel answers finish out of order', async () => {
+    const { store } = harness;
+    const baseTime = 2_000_000_000_000;
+    jest.useFakeTimers({ now: baseTime });
+    try {
+      const session = await harness.createEmptySession({ agentId: await harness.makeAgentId() });
+      const older = await settleTurn(store, session.id, 'Earlier question');
+      jest.setSystemTime(baseTime + 100);
+      const parallel = await store.reserveSubmission({
+        ...messageIds(),
+        ...RESERVATION_FACTS,
+        sessionId: session.id,
+        userParts: [{ id: 'question', type: 'text', text: 'Compare', state: 'done' }],
+        additionalReplies: [{ assistantMessageId: uuidv7(), ...RESERVATION_FACTS }],
+      });
+      const [second] = parallel.additionalAssistantMessages;
+      for (const { assistantMessageId, completedAt } of [
+        { assistantMessageId: second!.id, completedAt: baseTime + 200 },
+        { assistantMessageId: parallel.assistantMessage.id, completedAt: baseTime + 300 },
+      ]) {
+        jest.setSystemTime(completedAt);
+        await store.finalizeAssistantMessage({
+          assistantMessageId,
+          status: 'success',
+          parts: [],
+          usage: null,
+          error: null,
+          contextCheckpoint: null,
+          runtimeStats: { runtimeTiming: terminalTiming() },
+        });
+      }
+      const readActivity = () =>
+        (
+          harness.raw
+            .prepare('SELECT last_activity_at AS lastActivityAt FROM agent_session WHERE id = ?')
+            .get(session.id) as { lastActivityAt: number }
+        ).lastActivityAt;
+      expect(readActivity()).toBe(baseTime + 300);
+
+      await store.deleteTurn({ sessionId: session.id, turnId: older.turnId });
+
+      expect(readActivity()).toBe(baseTime + 300);
+      expect(
+        (await store.listTurnMessages(session.id, parallel.turnId)).map((row) => row.id),
+      ).toEqual([parallel.userMessage.id, parallel.assistantMessage.id, second!.id]);
+
+      await store.deleteTurn({
+        sessionId: session.id,
+        turnId: parallel.turnId,
+        messageId: parallel.assistantMessage.id,
+      });
+
+      expect(readActivity()).toBe(baseTime + 200);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('publishes the complete fork after commit and skips rejected forks', async () => {
@@ -2405,6 +3269,17 @@ describe('SqliteAgentSessionStore message tree', () => {
       siblingsGroupId: 1,
       turnId: reserved.turnId,
     });
+    expect(
+      harness.raw
+        .prepare(
+          'SELECT id, pos, reply_id FROM agent_session_message WHERE session_id = ? ORDER BY pos',
+        )
+        .all(sessionId),
+    ).toEqual([
+      { id: reserved.userMessage.id, pos: 1, reply_id: null },
+      { id: reserved.assistantMessage.id, pos: 2, reply_id: reserved.userMessage.id },
+      { id: second.id, pos: 3, reply_id: reserved.userMessage.id },
+    ]);
     expect(await activeNode()).toBe(reserved.assistantMessage.id);
     expect(await ids()).toEqual([reserved.userMessage.id, reserved.assistantMessage.id]);
     expect(await ids(second!.id)).toEqual([reserved.userMessage.id, second!.id]);
@@ -2426,6 +3301,11 @@ describe('SqliteAgentSessionStore message tree', () => {
       assistantMessageId: uuidv7(),
       ...RESERVATION_FACTS,
     });
+    expect(
+      harness.raw
+        .prepare('SELECT pos, reply_id FROM agent_session_message WHERE id = ?')
+        .get(sibling.assistantMessage.id),
+    ).toEqual({ pos: 5, reply_id: first.userMessage.id });
     await settle(sibling.assistantMessage.id);
     expect(sibling.assistantMessage).toMatchObject({
       parentId: first.userMessage.id,
@@ -2443,6 +3323,53 @@ describe('SqliteAgentSessionStore message tree', () => {
     // A message already on the selected branch keeps the current leaf.
     await store.selectMessage(sessionId, first.userMessage.id);
     expect(await activeNode()).toBe(continued.assistantMessage.id);
+  });
+
+  test('deletes only the selected answer subtree while retaining the question, siblings and independent forks', async () => {
+    const first = await settleTurn(store, sessionId, 'Shared question');
+    const kept = await settleTurn(store, sessionId, 'Follow-up on A');
+    const sibling = await store.reserveAnswer({
+      sessionId,
+      userMessageId: first.userMessage.id,
+      assistantMessageId: uuidv7(),
+      ...RESERVATION_FACTS,
+    });
+    await settle(sibling.assistantMessage.id);
+    const followUp = await settleTurn(store, sessionId, 'Follow-up on B');
+    const nested = await store.reserveAnswer({
+      sessionId,
+      userMessageId: followUp.userMessage.id,
+      assistantMessageId: uuidv7(),
+      ...RESERVATION_FACTS,
+    });
+    await settle(nested.assistantMessage.id);
+    const fork = await store.forkSession({ sessionId, fromMessageId: nested.assistantMessage.id });
+    if (fork.status !== 'forked') throw new Error('Expected a fork');
+
+    const result = await store.deleteTurn({
+      sessionId,
+      turnId: first.turnId,
+      messageId: sibling.assistantMessage.id,
+    });
+    expect(result).toEqual({
+      status: 'deleted',
+      branchDeleted: true,
+      deletedMessageIds: expect.arrayContaining([
+        sibling.assistantMessage.id,
+        followUp.userMessage.id,
+        followUp.assistantMessage.id,
+        nested.assistantMessage.id,
+      ]),
+    });
+    expect(await ids()).toEqual([
+      first.userMessage.id,
+      first.assistantMessage.id,
+      kept.userMessage.id,
+      kept.assistantMessage.id,
+    ]);
+    expect(await activeNode()).toBe(kept.assistantMessage.id);
+    expect(await store.getMessage(sessionId, sibling.assistantMessage.id)).toBeNull();
+    expect(await store.listMessages(fork.session.id)).toHaveLength(4);
   });
 
   test('continues from an earlier answer without dropping its existing continuation', async () => {
@@ -2468,6 +3395,47 @@ describe('SqliteAgentSessionStore message tree', () => {
       later.assistantMessage.id,
     ]);
     expect(await store.hasChildren(sessionId, first.assistantMessage.id)).toBe(true);
+  });
+
+  test('reserving an edit adds a sibling question and selects its own answer', async () => {
+    const first = await settleTurn(store, sessionId, 'Q1');
+    const later = await settleTurn(store, sessionId, 'Q2');
+    const edited = await store.reserveSubmission({
+      sessionId,
+      parentMessageId: first.userMessage.parentId,
+      userMessageId: uuidv7(),
+      assistantMessageId: uuidv7(),
+      ...RESERVATION_FACTS,
+      userParts: [{ id: 'input-0', type: 'text', text: 'Q1, edited', state: 'done' }],
+    });
+    // The edited question keeps its own answers and the later exchange: the edit
+    // is a sibling question under the same parent, not a replacement branch.
+    expect(edited.userMessage.parentId).toBe(first.userMessage.parentId);
+    expect(edited.assistantMessage).toMatchObject({
+      parentId: edited.userMessage.id,
+      siblingsGroupId: 0,
+      turnId: edited.turnId,
+      status: 'pending',
+    });
+    expect(edited.turnId).not.toBe(first.turnId);
+    expect(await activeNode()).toBe(edited.assistantMessage.id);
+    // The transcript reads the edited branch from the selected leaf.
+    expect(await ids()).toEqual([edited.userMessage.id, edited.assistantMessage.id]);
+    expect(await ids(later.assistantMessage.id)).toEqual([
+      first.userMessage.id,
+      first.assistantMessage.id,
+      later.userMessage.id,
+      later.assistantMessage.id,
+    ]);
+    expect(
+      (await store.listTurnMessages(sessionId, edited.turnId)).flatMap(
+        (message) => `${message.id}:${message.status}`,
+      ),
+    ).toEqual([`${edited.userMessage.id}:success`, `${edited.assistantMessage.id}:pending`]);
+    // The accumulated activity time still belongs to the edit.
+    expect(await store.getSession(sessionId)).toMatchObject({
+      activeNodeId: edited.assistantMessage.id,
+    });
   });
 
   test('deleting a question removes all of its answers and keeps later questions on its parent', async () => {
@@ -2503,7 +3471,11 @@ describe('SqliteAgentSessionStore message tree', () => {
   test('deleting the selected branch selects the newest surviving leaf', async () => {
     const first = await settleTurn(store, sessionId, 'Q1');
     const second = await settleTurn(store, sessionId, 'Q2');
-    await store.deleteTurn({ sessionId, turnId: second.turnId });
+    await store.deleteTurn({
+      sessionId,
+      turnId: second.turnId,
+      messageId: second.assistantMessage.id,
+    });
     expect(await activeNode()).toBe(first.assistantMessage.id);
     await store.deleteTurn({ sessionId, turnId: first.turnId });
     expect(await activeNode()).toBeNull();
@@ -2577,5 +3549,53 @@ describe('SqliteAgentSessionStore message tree', () => {
       (await store.loadRuntimeTurnContext(sessionId, null, turns[0]!.assistantMessage.id))
         .referencedFileEntryIds,
     ).toEqual([INPUT_FILE_ID]);
+    const withoutFiles = await store.loadRuntimeTurnContext(
+      sessionId,
+      null,
+      turns[0]!.assistantMessage.id,
+      { includeReferencedFiles: false },
+    );
+    expect(withoutFiles.referencedFileEntryIds).toEqual([]);
+    expect(withoutFiles.hasMessages).toBe(true);
+    expect(withoutFiles.history).toHaveLength(2);
+  });
+
+  test('loads long runtime history in bounded path batches without full-tree depth scans and honors abort', async () => {
+    const turnCount = 40;
+    const expectedIds: string[] = [];
+    for (let index = 0; index < turnCount; index += 1) {
+      const turn = await settleTurn(store, sessionId, `Question ${index}`);
+      expectedIds.push(turn.userMessage.id, turn.assistantMessage.id);
+    }
+
+    const prepare = jest.spyOn(harness.raw!, 'prepare');
+    try {
+      const context = await store.loadRuntimeTurnContext(sessionId, null, undefined, {
+        includeReferencedFiles: false,
+      });
+      expect(context.history.map((message) => message.id)).toEqual(expectedIds);
+      expect(context.hasMessages).toBe(true);
+      expect(context.referencedFileEntryIds).toEqual([]);
+      expect(
+        prepare.mock.calls.some(
+          ([statement]) => typeof statement === 'string' && statement.includes('tree_depth'),
+        ),
+      ).toBe(false);
+      const batchQueries = prepare.mock.calls.filter(
+        ([statement]) => typeof statement === 'string' && statement.includes('AND message.id IN ('),
+      );
+      expect(batchQueries.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      prepare.mockRestore();
+    }
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      store.loadRuntimeTurnContext(sessionId, null, undefined, {
+        includeReferencedFiles: false,
+        signal: aborted.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

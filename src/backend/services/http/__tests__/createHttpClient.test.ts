@@ -64,6 +64,35 @@ function mockAdapter(
 }
 
 describe('createHttpClient', () => {
+  it.each(['HEAD', 'OPTIONS'] as const)('supports ordinary %s requests', async (method) => {
+    const adapter = mockAdapter(async (config) => response(config, 204, ''));
+    const client = __testing.createHttpClientFactoryWithAdapter(adapter)({
+      baseUrl: 'https://example.com',
+    });
+    await expect(client.request({ method, path: '/' })).resolves.toMatchObject({
+      status: 204,
+      data: '',
+    });
+    expect(adapter.mock.calls[0][0].method).toBe(method);
+  });
+
+  it('preserves serialized JSON body bytes instead of applying Axios JSON transformation', async () => {
+    const body = ' { invalid JSON }\n';
+    const adapter = mockAdapter(async (config) => {
+      expect(config.data).toBe(body);
+      return response(config, 200, 'ok');
+    });
+    const client = __testing.createHttpClientFactoryWithAdapter(adapter)({
+      baseUrl: 'https://example.com',
+    });
+    await client.request({
+      method: 'POST',
+      path: '/',
+      body,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
   it('redacts capability paths and transport messages without changing the request destination', async () => {
     const reportId = '550e8400-e29b-41d4-a716-446655440000';
     const adapter = mockAdapter(async (config) => {
@@ -161,6 +190,7 @@ describe('createHttpClient', () => {
   it('lets public downloads inspect redirects without sending native cookies', async () => {
     const adapter = mockAdapter(async (config) => {
       expect(config.fetchOptions?.redirect).toBe('manual');
+      expect(config.fetchOptions?.credentials).toBe('omit');
       expect(config.withCredentials).toBe(false);
       return response(config, 302, '', new AxiosHeaders({ Location: '/article' }));
     });
@@ -650,5 +680,132 @@ describe('createHttpClient', () => {
 
     expect(error).toMatchObject({ kind: 'http', status: 401 });
     expect(adapter).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('keeps HTTP failure callers isolated per client and lets operations specialize per request', async () => {
+  const adapter = mockAdapter(async (config) => {
+    throw responseError(config, 429, {});
+  });
+  const createClient = __testing.createHttpClientFactoryWithAdapter(adapter);
+  const registry = createClient({
+    baseUrl: 'https://example.com',
+    serviceName: 'ProviderRegistryUpdaterService',
+    operation: 'registry.update',
+  });
+  const updates = createClient({
+    baseUrl: 'https://example.com',
+    serviceName: 'AppUpdate',
+    operation: 'apk.release',
+  });
+  await Promise.allSettled([
+    registry.request({ method: 'GET', path: '/manifest', operation: 'registry.manifest' }),
+    updates.request({ method: 'GET', path: '/release' }),
+  ]);
+  expect(transportLogger.warn).toHaveBeenCalledTimes(2);
+  expect(transportLogger.warn).toHaveBeenCalledWith(
+    'HTTP request failed.',
+    expect.objectContaining({
+      status: 429,
+      serviceName: 'ProviderRegistryUpdaterService',
+      operation: 'registry.manifest',
+    }),
+  );
+  expect(transportLogger.warn).toHaveBeenCalledWith(
+    'HTTP request failed.',
+    expect.objectContaining({ status: 429, serviceName: 'AppUpdate', operation: 'apk.release' }),
+  );
+  const config = adapter.mock.calls[0][0];
+  expect(config.headers.has('serviceName')).toBe(false);
+  expect(config.headers.has('operation')).toBe(false);
+});
+
+it('drops unsafe caller tags before logging a transport error', async () => {
+  const adapter = mockAdapter(async (config) => {
+    throw responseError(config, 429, {});
+  });
+  const client = __testing.createHttpClientFactoryWithAdapter(adapter)({
+    baseUrl: 'https://example.com',
+    serviceName: 'https://example.com?token=secret',
+    operation: 'Bearer secret',
+  });
+  await expect(client.request({ method: 'GET', path: '/' })).rejects.toMatchObject({ status: 429 });
+  expect(transportLogger.warn).toHaveBeenCalledWith(
+    'HTTP request failed.',
+    expect.objectContaining({ serviceName: undefined, operation: undefined }),
+  );
+});
+
+it('preserves non-Axios error diagnostics alongside safe caller tags', async () => {
+  const unexpected = new TypeError('Malformed adapter output');
+  const adapter = mockAdapter(async () => {
+    throw unexpected;
+  });
+  const createClient = __testing.createHttpClientFactoryWithAdapter(adapter);
+  const client = createClient({
+    baseUrl: 'https://example.com',
+    serviceName: 'AppUpdate',
+    operation: 'apk.release',
+  });
+
+  await expect(client.request({ method: 'GET', path: '/' })).rejects.toMatchObject({
+    kind: 'internal',
+    code: 'HTTP_INTERNAL_ERROR',
+  });
+  expect(transportLogger.error).toHaveBeenCalledWith(
+    'HTTP transport failed unexpectedly.',
+    unexpected,
+    { serviceName: 'AppUpdate', operation: 'apk.release' },
+  );
+
+  await expect(
+    client.request({ method: 'GET', path: '/secret-id', logPath: '/redacted' }),
+  ).rejects.toMatchObject({
+    kind: 'internal',
+    code: 'HTTP_INTERNAL_ERROR',
+  });
+  expect(transportLogger.error).toHaveBeenLastCalledWith('HTTP transport failed unexpectedly.', {
+    serviceName: 'AppUpdate',
+    operation: 'apk.release',
+    path: '/redacted',
+  });
+});
+
+it('preserves onRequest rewrites when an adapter throws a non-Axios error without config', async () => {
+  const unexpected = new TypeError('Malformed adapter output');
+  const adapter = mockAdapter(async () => {
+    throw unexpected;
+  });
+  const onError = jest.fn((error: HttpError, _request: HttpRequest<unknown>) => error);
+  const createClient = __testing.createHttpClientFactoryWithAdapter(adapter);
+  const client = createClient({
+    baseUrl: 'https://example.com',
+    serviceName: 'AppUpdate',
+    operation: 'apk.release',
+    interceptors: [
+      {
+        onRequest: (request) => ({
+          ...request,
+          operation: 'apk.release.rewritten',
+          logPath: '/redacted-by-interceptor',
+        }),
+        onError,
+      },
+    ],
+  });
+
+  await expect(client.request({ method: 'GET', path: '/secret-id' })).rejects.toMatchObject({
+    kind: 'internal',
+    code: 'HTTP_INTERNAL_ERROR',
+  });
+  expect(transportLogger.error).toHaveBeenCalledWith('HTTP transport failed unexpectedly.', {
+    serviceName: 'AppUpdate',
+    operation: 'apk.release.rewritten',
+    path: '/redacted-by-interceptor',
+  });
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(onError.mock.calls[0]?.[1]).toMatchObject({
+    operation: 'apk.release.rewritten',
+    logPath: '/redacted-by-interceptor',
   });
 });

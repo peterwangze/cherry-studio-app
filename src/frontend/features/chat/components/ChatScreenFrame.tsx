@@ -5,10 +5,13 @@ import { Platform, View, type ViewInstance } from 'react-native';
 import Animated, { Extrapolation, interpolate, useAnimatedStyle } from 'react-native-reanimated';
 
 import { ReadingContentFrame } from '@/frontend/appShell/layout';
+import { useHideFloatingDock } from '@/frontend/appShell/navigationShell/state';
 
+import { ChatShareSelectionScope, useChatShareHeaderSelection } from '../share/chatShareSelection';
 import {
   FullScreenLayerProvider,
   useFullScreenLayerProgress,
+  useIsFullScreenLayerCoveringChrome,
   useIsFullScreenLayerPresented,
 } from './FullScreenLayer';
 
@@ -18,27 +21,38 @@ const HEADER_FADE_END = 0.5;
 export function ChatScreenFrame({
   children,
   header: Header,
-}: PropsWithChildren<{
-  header: ComponentType<{ blurTarget: RefObject<ViewInstance | null>; hidden?: boolean }>;
-}>) {
+  headerPlacement,
+  surface,
+}: ChatScreenFrameProps) {
   return (
-    <Composer.Expansion>
-      <FullScreenLayerProvider>
-        <ChatScreenContent header={Header}>{children}</ChatScreenContent>
-      </FullScreenLayerProvider>
-    </Composer.Expansion>
+    <ChatShareSelectionScope>
+      <Composer.Expansion>
+        <FullScreenLayerProvider>
+          <ChatScreenContent header={Header} headerPlacement={headerPlacement} surface={surface}>
+            {children}
+          </ChatScreenContent>
+        </FullScreenLayerProvider>
+      </Composer.Expansion>
+    </ChatShareSelectionScope>
   );
 }
+
+type ChatScreenFrameProps = PropsWithChildren<{
+  header: ComponentType<ChatHeaderProps>;
+  headerPlacement?: 'overlay' | 'inline';
+  surface?: 'default' | 'sheet';
+}>;
 
 function ChatScreenContent({
   children,
   header: Header,
-}: PropsWithChildren<{
-  header: ComponentType<{ blurTarget: RefObject<ViewInstance | null>; hidden?: boolean }>;
-}>) {
+  headerPlacement = 'overlay',
+  surface = 'default',
+}: ChatScreenFrameProps) {
   const blurTarget = useRef<ViewInstance>(null);
   const expansion = useComposerExpansion();
   const isLayerPresented = useIsFullScreenLayerPresented();
+  const isShareSelecting = useChatShareHeaderSelection() !== undefined;
   const layerProgress = useFullScreenLayerProgress();
   const headerFadeStyle = useAnimatedStyle(() => ({
     opacity: interpolate(
@@ -50,12 +64,18 @@ function ChatScreenContent({
   }));
   return (
     <>
+      {surface !== 'sheet' ? (
+        <ChatScreenDockGuard hidden={Boolean(expansion?.state.isPresented || isShareSelecting)} />
+      ) : null}
+      {headerPlacement === 'inline' ? <ChatHeader header={Header} blurTarget={blurTarget} /> : null}
       <BlurTargetView ref={blurTarget} style={{ flex: 1 }}>
-        <View className="flex-1 bg-chat-background">
+        <View
+          className={surface === 'sheet' ? 'flex-1 bg-transparent' : 'flex-1 bg-chat-background'}
+        >
           <ReadingContentFrame>{children}</ReadingContentFrame>
         </View>
       </BlurTargetView>
-      {Platform.OS === 'android' ? (
+      {headerPlacement === 'inline' ? null : Platform.OS === 'android' ? (
         // Android draws its header in the app, so it fades with the layer's motion on the UI
         // thread; removing it partway through would stall the motion and pop.
         <Animated.View
@@ -64,11 +84,40 @@ function ChatScreenContent({
           pointerEvents={isLayerPresented ? 'none' : 'box-none'}
           style={headerFadeStyle}
         >
-          <Header blurTarget={blurTarget} hidden={expansion?.state.isPresented} />
+          <ChatHeader
+            header={Header}
+            blurTarget={blurTarget}
+            hidden={expansion?.state.isPresented}
+          />
         </Animated.View>
       ) : (
-        <Header blurTarget={blurTarget} hidden={expansion?.state.isPresented || isLayerPresented} />
+        <ChatHeader
+          header={Header}
+          blurTarget={blurTarget}
+          hidden={expansion?.state.isPresented || isLayerPresented}
+        />
       )}
     </>
   );
+}
+
+/** Keeps floating-dock subscriptions isolated so mid-motion chrome toggles never re-render the header. */
+function ChatScreenDockGuard({ hidden }: { hidden: boolean }) {
+  const isLayerCoveringChrome = useIsFullScreenLayerCoveringChrome();
+  useHideFloatingDock(hidden || isLayerCoveringChrome);
+  return null;
+}
+
+type ChatHeaderProps = {
+  blurTarget: RefObject<ViewInstance | null>;
+  hidden?: boolean;
+  selection?: { selectedCount: number; onExit(): void };
+};
+
+function ChatHeader({
+  header: Header,
+  ...props
+}: ChatHeaderProps & { header: ComponentType<ChatHeaderProps> }) {
+  const selection = useChatShareHeaderSelection();
+  return <Header {...props} selection={selection} />;
 }

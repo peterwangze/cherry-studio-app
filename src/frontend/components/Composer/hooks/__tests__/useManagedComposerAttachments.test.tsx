@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import type {
@@ -8,6 +8,7 @@ import type {
 } from '@/frontend/components/Composer/utils/composerAttachments';
 import { type FileEntryId, FileEntrySchema } from '@/shared/data/types/file';
 
+import { ComposerDraft } from '../../ComposerDraft';
 import { useManagedComposerAttachments } from '../useManagedComposerAttachments';
 
 const mockCreateInternalEntry = jest.fn();
@@ -235,6 +236,32 @@ describe('useManagedComposerAttachments', () => {
     expect(mockDeleteEntry).not.toHaveBeenCalled();
   });
 
+  it('finishes an import in its original draft across a switch without importing twice', async () => {
+    const a = new ComposerDraft();
+    const b = new ComposerDraft();
+    const importing = deferred<ReturnType<typeof resolvedFile>>();
+    mockCreateInternalEntry.mockReturnValueOnce(importing.promise);
+    const tree = (id: string, buffer: ComposerDraft) => (
+      <Probe key={id} buffer={buffer} initialAttachments={[]} />
+    );
+    await act(async () => {
+      renderer = create(tree('A', a));
+    });
+    await act(async () => snapshot!.addAttachments([source('slow.pdf')]));
+    await act(async () => renderer!.update(tree('B', b)));
+    expect(snapshot!.attachments).toEqual([]);
+    await act(async () => {
+      importing.resolve(resolvedFile('00000000-0000-7000-8000-000000000014', 'slow.pdf'));
+      await importing.promise;
+    });
+    expect(snapshot!.attachments).toEqual([]);
+    await act(async () => renderer!.update(tree('A', a)));
+    expect(snapshot!.attachments).toEqual([
+      expect.objectContaining({ name: 'slow.pdf', status: 'ready' }),
+    ]);
+    expect(mockCreateInternalEntry).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps an import that finishes after the composer unmounts', async () => {
     const pending = deferred<ReturnType<typeof resolvedFile>>();
     mockCreateInternalEntry.mockReturnValue(pending.promise);
@@ -415,14 +442,75 @@ describe('useManagedComposerAttachments', () => {
     ]);
     expect(mockDeleteEntry).not.toHaveBeenCalled();
   });
+
+  it('restarts the import of a tile restored as still importing via setAttachments', async () => {
+    const first = deferred<ReturnType<typeof resolvedFile>>();
+    mockCreateInternalEntry
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(resolvedFile('00000000-0000-7000-8000-000000000041', 'slow.pdf'));
+    await renderHook();
+    await act(async () => snapshot?.addAttachments([source('slow.pdf')]));
+    const stashed = [...(snapshot?.attachments ?? [])];
+    expect(stashed).toEqual([expect.objectContaining({ name: 'slow.pdf', status: 'importing' })]);
+
+    // The edit stash clears attachments and their import tokens, then restores them.
+    await act(async () => snapshot?.clearAttachments());
+    await act(async () => snapshot?.setAttachments(stashed));
+
+    // The orphaned original completion is ignored; the restarted import resolves the tile.
+    await act(async () => {
+      first.resolve(resolvedFile('00000000-0000-7000-8000-000000000040', 'slow.pdf'));
+      await first.promise;
+    });
+    await act(flushPromises);
+
+    expect(mockCreateInternalEntry).toHaveBeenCalledTimes(2);
+    expect(snapshot?.attachments).toEqual([
+      expect.objectContaining({
+        fileEntryId: '00000000-0000-7000-8000-000000000041',
+        status: 'ready',
+      }),
+    ]);
+  });
+
+  it('restarts the import of a tile re-added as still importing via addAttachments', async () => {
+    const first = deferred<ReturnType<typeof resolvedFile>>();
+    mockCreateInternalEntry
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(resolvedFile('00000000-0000-7000-8000-000000000043', 'slow.pdf'));
+    await renderHook();
+    await act(async () => snapshot?.addAttachments([source('slow.pdf')]));
+    const stashed = [...(snapshot?.attachments ?? [])];
+    expect(stashed).toEqual([expect.objectContaining({ name: 'slow.pdf', status: 'importing' })]);
+
+    await act(async () => snapshot?.clearAttachments());
+    await act(async () => snapshot?.addAttachments(stashed));
+
+    await act(async () => {
+      first.resolve(resolvedFile('00000000-0000-7000-8000-000000000042', 'slow.pdf'));
+      await first.promise;
+    });
+    await act(flushPromises);
+
+    expect(mockCreateInternalEntry).toHaveBeenCalledTimes(2);
+    expect(snapshot?.attachments).toEqual([
+      expect.objectContaining({
+        fileEntryId: '00000000-0000-7000-8000-000000000043',
+        status: 'ready',
+      }),
+    ]);
+  });
 });
 
 function Probe({
   initialAttachments,
+  buffer,
 }: {
+  buffer?: ComposerDraft;
   initialAttachments: readonly ComposerInitialAttachment[];
 }) {
-  const store = useManagedComposerAttachments(initialAttachments);
+  const [draft] = useState(() => buffer ?? new ComposerDraft('', initialAttachments));
+  const store = useManagedComposerAttachments(draft);
 
   useEffect(() => {
     snapshot = store;

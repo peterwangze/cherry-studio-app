@@ -5,18 +5,22 @@ import {
 } from '@cherrystudio/universal/ai/builtinTools';
 
 import type { MessageListItem, ToolMessagePart } from '@/frontend/components/Message';
+import { readToolResult, unwrapToolOutput } from '@/frontend/utils/agentToolOutput';
 import {
   type AgentErrorView,
   type AgentMessagePart,
   type AgentMessageView,
   type AgentSubmitMessageInput,
   AgentToolResultSchema,
+  isDeferredToolOutput,
 } from '@/shared/contracts/agent';
 import { type FileEntryId, fileEntryUrl } from '@/shared/data/types/file';
 import type { CherryMessagePart, MessageStatus } from '@/shared/data/types/message';
 import { withCherryMeta } from '@/shared/data/types/uiParts';
 import { classifyAgentFailureReason } from '@/shared/utils/agentFailure';
 import { projectAgentMessageDisplay } from '@/shared/utils/agentMessageDisplay';
+
+export { hydrateDeferredToolPart } from '@/frontend/utils/agentToolOutput';
 
 type SourceUrlPart = Extract<CherryMessagePart, { type: 'source-url' }>;
 
@@ -80,8 +84,13 @@ function toErrorPart(error: AgentErrorView): CherryMessagePart {
 }
 
 function toToolPart(part: Extract<AgentMessagePart, { type: 'dynamic-tool' }>): CherryMessagePart {
-  const result = AgentToolResultSchema.safeParse(part.output);
+  const deferred = isDeferredToolOutput(part.output) ? part.output : undefined;
+  const result = deferred ? undefined : readToolResult(part.output);
+  const metadata = deferred ?? result;
   const base = {
+    ...(part.toolRef.source === 'builtin'
+      ? { toolMetadata: { cherry: { tool: { type: 'builtin' as const } } } }
+      : {}),
     ...(part.toolRef.source === 'mcp'
       ? {
           toolMetadata: {
@@ -89,12 +98,11 @@ function toToolPart(part: Extract<AgentMessagePart, { type: 'dynamic-tool' }>): 
           },
         }
       : {}),
-    ...(part.toolRef.source === 'mcp' && result.success && result.data.mcpSource
-      ? { mcpSource: result.data.mcpSource }
+    ...(part.toolRef.source === 'mcp' && metadata?.mcpSource
+      ? { mcpSource: metadata.mcpSource }
       : {}),
-    ...(part.toolRef.source === 'mcp' && result.success && result.data.mcpApp
-      ? { mcpApp: result.data.mcpApp }
-      : {}),
+    ...(part.toolRef.source === 'mcp' && metadata?.mcpApp ? { mcpApp: metadata.mcpApp } : {}),
+    ...(deferred ? { deferredToolResult: deferred.$deferredToolResult } : {}),
     input: part.input,
     ...(part.inputPreview ? { inputPreview: part.inputPreview } : {}),
     ...(part.progress ? { progress: part.progress } : {}),
@@ -126,7 +134,7 @@ function toToolPart(part: Extract<AgentMessagePart, { type: 'dynamic-tool' }>): 
     case 'output-available':
       return {
         ...base,
-        output: unwrapToolOutput(part.output),
+        output: deferred ? { ...deferred.summary } : unwrapToolOutput(part.output, result),
         state: 'output-available',
       } as CherryMessagePart;
     case 'denied':
@@ -143,6 +151,8 @@ function toToolPart(part: Extract<AgentMessagePart, { type: 'dynamic-tool' }>): 
         errorText: part.error?.message ?? '',
         state: 'output-error',
       } satisfies ToolMessagePart;
+      // Keep the app's error receipt alongside the SDK's output-error state.
+      if (deferred) Object.assign(failedPart, { output: { ...deferred.summary } });
       return failedPart;
     }
     case 'interrupted':
@@ -154,12 +164,6 @@ function toToolPart(part: Extract<AgentMessagePart, { type: 'dynamic-tool' }>): 
         { settledByApp: true },
       );
   }
-}
-
-/** Shared tool renderers consume the capability value, not the Runtime envelope. */
-function unwrapToolOutput(output: Extract<AgentMessagePart, { type: 'dynamic-tool' }>['output']) {
-  const parsed = AgentToolResultSchema.safeParse(output);
-  return parsed.success ? parsed.data.value : output;
 }
 
 function toDisplayPart(part: AgentMessagePart): CherryMessagePart {
@@ -179,6 +183,7 @@ function toDisplayPart(part: AgentMessagePart): CherryMessagePart {
       return part.pluginReferences?.length ||
         part.skillReferences?.length ||
         part.selectionReferences?.length ||
+        part.sshReferences?.length ||
         part.skillSelections?.length ||
         part.skillAction ||
         part.quotes
@@ -190,6 +195,7 @@ function toDisplayPart(part: AgentMessagePart): CherryMessagePart {
                 ...(part.pluginReferences ?? []),
                 ...(part.skillReferences ?? []),
                 ...(part.selectionReferences ?? []),
+                ...(part.sshReferences ?? []),
                 ...(part.skillAction ? [{ type: 'skill-action', action: part.skillAction }] : []),
                 ...(part.skillSelections ?? []).map((activation) => ({
                   type: 'skill',
@@ -284,7 +290,7 @@ function projectAgentPart(
   return projection;
 }
 
-function toDisplayParts(
+export function toAgentMessageDisplayParts(
   parts: readonly AgentMessagePart[],
   cache?: AgentMessageListProjectionCache,
 ): Pick<NonNullable<MessageListItem['data']>, 'partKeys' | 'parts' | 'attachmentReports'> {
@@ -358,7 +364,7 @@ export function toAgentMessageListItem(
     agentSessionId: message.sessionId,
     createdAt: message.createdAt,
     data: {
-      ...toDisplayParts(
+      ...toAgentMessageDisplayParts(
         message.status === 'cancelled'
           ? projectAgentMessageDisplay(message).parts.filter(
               (part) =>
@@ -383,11 +389,15 @@ export function toAgentMessageListItem(
             key: `answers:${message.parentId}`,
             siblings: message.siblings.map((sibling) => ({
               id: sibling.id,
-              status: toDisplayStatus(sibling.status),
+              status: toDisplayStatus(sibling.id === message.id ? message.status : sibling.status),
               modelId: sibling.modelId,
             })),
           },
         }
+      : {}),
+    // Editing a sent question adds a sibling question; the row offers those versions.
+    ...(message.siblings && message.role === 'user'
+      ? { questionBranch: { siblings: message.siblings.map((sibling) => sibling.id) } }
       : {}),
     role: message.role,
     ...(message.stats ? { stats: message.stats } : {}),
@@ -418,7 +428,7 @@ export function createPendingChatMessages(
   return [
     {
       createdAt,
-      data: toDisplayParts(parts),
+      data: toAgentMessageDisplayParts(parts),
       id: input.userMessageId,
       role: 'user',
       status: 'pending',
@@ -440,20 +450,20 @@ export function mergeAgentMessageViews(
   live: readonly AgentMessageView[],
 ): readonly AgentMessageView[] {
   if (live.length === 0) {
-    return persisted;
+    return orderMessageParents(persisted);
   }
   if (persisted.length === 0) {
-    return live;
+    return orderMessageParents(live);
   }
 
   const liveById = new Map(live.map((message) => [message.id, message]));
   const persistedIds = new Set(persisted.map((message) => message.id));
   const compareMessages = (left: AgentMessageView, right: AgentMessageView) =>
     Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
-    // Match the store's binary (createdAt, id) order, not locale collation.
+    // Use reservation order only to place detached live rows around a bounded history window.
     (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-  // filter() already returns a fresh array, so sorting it in place is safe.
-  const newLive = live.filter((message) => !persistedIds.has(message.id)).sort(compareMessages);
+  // Arrival order also orders accepted steer questions whose intervening assistant has no output yet.
+  const newLive = live.filter((message) => !persistedIds.has(message.id));
   const merged: AgentMessageView[] = [];
   let liveIndex = 0;
 
@@ -474,7 +484,22 @@ export function mergeAgentMessageViews(
     );
   }
   merged.push(...newLive.slice(liveIndex));
-  return merged;
+  return orderMessageParents(merged);
+}
+
+function orderMessageParents(messages: readonly AgentMessageView[]): readonly AgentMessageView[] {
+  const byId = new Map(messages.map((message) => [message.id, message]));
+  const visited = new Set<string>();
+  const ordered: AgentMessageView[] = [];
+  function visit(message: AgentMessageView) {
+    if (visited.has(message.id)) return;
+    visited.add(message.id);
+    const parent = message.parentId ? byId.get(message.parentId) : undefined;
+    if (parent) visit(parent);
+    ordered.push(message);
+  }
+  for (const message of messages) visit(message);
+  return ordered.every((message, index) => message === messages[index]) ? messages : ordered;
 }
 
 export function toAgentMessageListItems(

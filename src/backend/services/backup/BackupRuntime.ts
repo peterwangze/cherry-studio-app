@@ -6,13 +6,18 @@ import { Platform } from 'react-native';
 import { BaseService, DependsOn, Injectable } from '@/backend/core/lifecycle';
 import { storageMutationGate } from '@/backend/core/storage/StorageMutationGate';
 import {
+  assertBackupBelongsToActiveProfile,
   bundledBackupVersion,
   captureDatabase,
   normalizeBackupDatabase,
+  prepareEnterpriseBackup,
   prepareRestoredDatabase,
   readDevicePreferences,
+  withBackupDatabase,
 } from '@/backend/data/db/backupDatabase';
 import type { DbService } from '@/backend/data/db/DbService';
+import { hasHeavyPendingMigrations } from '@/backend/data/db/migrationRunner';
+import { migrations } from '@/backend/data/db/migrations';
 import {
   backupStorageNative,
   databaseDirectory,
@@ -31,13 +36,44 @@ import {
 
 import { getBackupStorage } from '../../../../modules/backup-storage';
 import { archiveFile, packBackup, unpackBackup } from './backupArchive';
-import { BACKUP_LIMITS, type BackupManifest, validateManifest } from './backupFormat';
+import {
+  BACKUP_FORMAT_VERSION,
+  BACKUP_LIMITS,
+  type BackupManifest,
+  validateManifest,
+} from './backupFormat';
 import {
   captureResources,
   requireDiskSpace,
   restoredFile,
   validateResourceReferences,
 } from './backupResources';
+
+// Keep native size snapshots cooperative by yielding every 64 entries.
+const INVENTORY_YIELD_ENTRIES = 64;
+const RESTORE_KEEP_AWAKE_TAG = 'cherry.backupRestore';
+
+function activateRestoreKeepAwake(): void {
+  try {
+    const { activateKeepAwakeAsync } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- keep-awake is needed only during heavy restore migrations
+      require('expo-keep-awake') as typeof import('expo-keep-awake');
+    void activateKeepAwakeAsync(RESTORE_KEEP_AWAKE_TAG).catch(() => undefined);
+  } catch {
+    // Native module may be unavailable in non-native test environments.
+  }
+}
+
+function deactivateRestoreKeepAwake(): void {
+  try {
+    const { deactivateKeepAwake } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- deactivate only after a heavy restore migration
+      require('expo-keep-awake') as typeof import('expo-keep-awake');
+    void deactivateKeepAwake(RESTORE_KEEP_AWAKE_TAG).catch(() => undefined);
+  } catch {
+    // Ignore teardown failures in non-native environments.
+  }
+}
 
 @Injectable('BackupRuntime')
 @DependsOn(['DbService'])
@@ -102,27 +138,56 @@ export class BackupRuntime extends BaseService implements BackupModule {
           const database = archiveFile(work, 'database/cherry.db');
           await captureDatabase(this.dbService.getSqlite(), database);
           requireDiskSpace(database.size);
-          await normalizeBackupDatabase(database, version);
+          await normalizeBackupDatabase(database, version, 'export');
+          await withBackupDatabase(database, prepareEnterpriseBackup);
           resources = await captureResources(storageDirectory(), work, signal);
         } finally {
           release();
         }
-        const entries: BackupManifest['entries'] = [];
-        for (const [index, path] of resources.paths.entries()) {
+        signal.throwIfAborted();
+        let payloadBytes = 0;
+        const payloads: { path: string; file: File; size: number }[] = [];
+        for (const path of resources.paths) {
           signal.throwIfAborted();
           const file = archiveFile(work, path);
-          entries.push({
-            path,
-            size: file.size,
-            sha256: await hashLocalFile(file.uri, signal),
-          });
-          this.publish({ phase: 'packing', completed: index, total: resources.paths.length * 2 });
+          const size = file.size;
+          if (!Number.isSafeInteger(size) || size < 0) throw new BackupError('invalid');
+          payloadBytes += size;
+          if (!Number.isSafeInteger(payloadBytes)) throw new BackupError('invalid');
+          if (payloadBytes > BACKUP_LIMITS.expandedBytes) throw new BackupError('too-large');
+          payloads.push({ path, file, size });
+          if (payloads.length % INVENTORY_YIELD_ENTRIES === 0) {
+            signal.throwIfAborted();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            signal.throwIfAborted();
+          }
+        }
+        if (payloads.length > BACKUP_LIMITS.entries) throw new BackupError('too-large');
+        const totalBytes = 2 * payloadBytes;
+        let lastPercentage = -1;
+        const publishPacking = (completed: number) => {
+          signal.throwIfAborted();
+          const percentage = totalBytes > 0 ? Math.floor((completed / totalBytes) * 100) : 0;
+          if (percentage === lastPercentage) return;
+          lastPercentage = percentage;
+          this.publish({ phase: 'packing', completed, total: totalBytes });
+        };
+        publishPacking(0);
+        const entries: BackupManifest['entries'] = [];
+        let hashedBytes = 0;
+        for (const { path, file, size } of payloads) {
+          signal.throwIfAborted();
+          const sha256 = await hashLocalFile(file.uri, signal);
+          signal.throwIfAborted();
+          entries.push({ path, size, sha256 });
+          hashedBytes += size;
+          publishPacking(hashedBytes);
         }
         if (Platform.OS !== 'ios' && Platform.OS !== 'android')
           throw new BackupError('unavailable');
         const manifest = validateManifest({
           product: 'cherry-mobile',
-          formatVersion: 1,
+          formatVersion: BACKUP_FORMAT_VERSION,
           id: randomUUID(),
           createdAt: new Date().toISOString(),
           appVersion: Application.nativeApplicationVersion ?? 'unknown',
@@ -135,19 +200,20 @@ export class BackupRuntime extends BaseService implements BackupModule {
         const manifestBytes = new TextEncoder().encode(json).length;
         if (
           manifestBytes > BACKUP_LIMITS.manifestBytes ||
-          manifestBytes + entries.reduce((sum, entry) => sum + entry.size, 0) >
-            BACKUP_LIMITS.expandedBytes
+          manifestBytes + payloadBytes > BACKUP_LIMITS.expandedBytes
         )
           throw new BackupError('too-large');
         const manifestFile = archiveFile(work, 'manifest.json');
         manifestFile.create();
         manifestFile.writeSync(json);
-        requireDiskSpace(entries.reduce((sum, entry) => sum + entry.size, 0));
+        requireDiskSpace(payloadBytes);
         const filename = `cherry-mobile-${manifest.createdAt.replace(/[:.]/g, '-')}-${manifest.id.slice(0, 8)}.zip`;
         const output = new File(work, filename);
-        await packBackup(work, manifest, output, signal, (done, total) =>
-          this.publish({ phase: 'packing', completed: done, total }),
-        );
+        await packBackup(work, manifest, output, signal, (done, total) => {
+          if (total !== payloadBytes) throw new BackupError('invalid');
+          publishPacking(payloadBytes + done);
+        });
+        signal.throwIfAborted();
         this.exported = work;
         completed = true;
         this.publish({
@@ -189,6 +255,7 @@ export class BackupRuntime extends BaseService implements BackupModule {
         const database = archiveFile(extracted, 'database/cherry.db');
         requireDiskSpace(database.size);
         await normalizeBackupDatabase(database, manifest);
+        await withBackupDatabase(database, assertBackupBelongsToActiveProfile);
         await validateResourceReferences(extracted, manifest);
         signal.throwIfAborted();
         this.candidate = { directory: work, manifest };
@@ -219,7 +286,12 @@ export class BackupRuntime extends BaseService implements BackupModule {
       const { manifest } = candidate;
       const extracted = new Directory(candidate.directory, 'extracted');
       // Payloads move into the new generation unchanged; only the database is rewritten.
-      requireDiskSpace(archiveFile(extracted, 'database/cherry.db').size);
+      const databaseSize = archiveFile(extracted, 'database/cherry.db').size;
+      const needsHeavySchemaUpgrade = hasHeavyPendingMigrations(
+        migrations,
+        manifest.migrations.length,
+      );
+      requireDiskSpace(needsHeavySchemaUpgrade ? databaseSize * 2 : databaseSize);
       const target = storageDirectory(randomUUID());
       target.create({ intermediates: true });
       let staged = false;
@@ -228,19 +300,49 @@ export class BackupRuntime extends BaseService implements BackupModule {
         // Freeze before moving anything, so a busy app fails before the candidate is consumed.
         release = this.freeze();
         await this.quiesceAgent();
+        const stagingScale = 1_000;
+        const fileStageCap = 500;
         for (const [index, entry] of manifest.entries.entries()) {
           signal.throwIfAborted();
           const output = restoredFile(target, entry.path);
           output.parentDirectory.create({ intermediates: true, idempotent: true });
           await archiveFile(extracted, entry.path).move(output);
-          this.publish({ phase: 'staging', completed: index + 1, total: manifest.entries.length });
+          if (needsHeavySchemaUpgrade) {
+            this.publish({
+              phase: 'staging',
+              completed: Math.round(((index + 1) / manifest.entries.length) * fileStageCap),
+              total: stagingScale,
+            });
+          } else {
+            this.publish({
+              phase: 'staging',
+              completed: index + 1,
+              total: manifest.entries.length,
+            });
+          }
         }
         signal.throwIfAborted();
         const database = new File(target, 'database', 'cherry.db');
-        await prepareRestoredDatabase(
-          database,
-          await readDevicePreferences(this.dbService.getSqlite()),
-        );
+        if (needsHeavySchemaUpgrade) activateRestoreKeepAwake();
+        try {
+          await prepareRestoredDatabase(
+            database,
+            await this.dbService.withRead((sqlite) => readDevicePreferences(sqlite), signal),
+            needsHeavySchemaUpgrade
+              ? (progress) => {
+                  if (progress.done || progress.total <= 0) return;
+                  const ratio = Math.min(1, Math.max(0, progress.completed / progress.total));
+                  this.publish({
+                    phase: 'staging',
+                    completed: fileStageCap + Math.round(ratio * (stagingScale - fileStageCap)),
+                    total: stagingScale,
+                  });
+                }
+              : undefined,
+          );
+        } finally {
+          if (needsHeavySchemaUpgrade) deactivateRestoreKeepAwake();
+        }
         signal.throwIfAborted();
         // Moved payloads keep their verified hashes; startup re-verifies every entry.
         const databaseHash = await hashLocalFile(database.uri, signal);
@@ -349,7 +451,7 @@ export class BackupRuntime extends BaseService implements BackupModule {
     if (candidate?.directory.exists) candidate.directory.delete();
   }
 
-  protected async onStop(): Promise<void> {
+  protected override async onStop(): Promise<void> {
     this.stopped = true;
     this.operation?.abort();
     await this.pendingWork?.catch(() => {});

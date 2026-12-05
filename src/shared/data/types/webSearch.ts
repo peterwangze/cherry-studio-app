@@ -1,5 +1,4 @@
 import type {
-  WebSearchCapability as SharedWebSearchCapability,
   WebSearchErrorKind,
   WebSearchResult as SharedWebSearchResult,
 } from '@cherrystudio/web-search';
@@ -30,13 +29,15 @@ export const WEB_SEARCH_PROVIDER_IDS = [
   'serply',
   'searchapi',
   'desearch',
+  'stepfun',
+  'serpkite',
 ] as const;
 
 export type WebSearchProviderId = (typeof WEB_SEARCH_PROVIDER_IDS)[number];
 
 export const WEB_SEARCH_CAPABILITIES = ['searchKeywords', 'fetchUrls'] as const;
 
-export type WebSearchCapability = SharedWebSearchCapability;
+export type WebSearchCapability = (typeof WEB_SEARCH_CAPABILITIES)[number];
 
 export type WebSearchProviderFeatureCapability = {
   feature: WebSearchCapability;
@@ -73,6 +74,8 @@ export type WebSearchProviderOverrides = Partial<
  * Generated at runtime by merging preset with user overrides
  */
 export interface WebSearchProvider {
+  /** Explicit mobile service binding; execution selects its key through ProviderService. */
+  credentialsProviderId?: string;
   /** Unique provider identifier */
   id: WebSearchProviderId;
   /** Display name (from preset) */
@@ -162,10 +165,4 @@ export type WebSearchCompressionConfig = {
 export type WebSearchExecutionConfig = {
   maxResults: number;
   compression: WebSearchCompressionConfig;
-};
-
-export type WebSearchResolvedConfig = {
-  providers: WebSearchProvider[];
-  runtime: WebSearchExecutionConfig;
-  providerOverrides: WebSearchProviderOverrides;
 };

@@ -7,6 +7,7 @@ import type {
   AgentTurnView,
 } from '@/shared/contracts/agent';
 import { AgentProtocolError } from '@/shared/contracts/agent';
+import { createUniqueModelId } from '@/shared/data/types/model';
 
 import { AgentSessionChatClient, isAgentSessionBusy } from '../AgentSessionChatClient';
 
@@ -41,6 +42,44 @@ function snapshot(): AgentSessionSnapshot {
     streamingMessage: null,
   };
 }
+
+test('restores context usage and applies idle compaction updates without message events', async () => {
+  let listener!: (event: AgentEvent) => void;
+  const protocol = protocolWithObservation(
+    jest.fn(async (_sessionId: string, next: typeof listener) => {
+      listener = next;
+      return {
+        snapshot: {
+          ...snapshot(),
+          contextUsages: [{ messageId: 'answer', tokens: 90_000 }],
+        },
+        unsubscribe() {},
+      };
+    }),
+  );
+  const client = new AgentSessionChatClient(protocol);
+  const unsubscribe = client.subscribe('session-1', () => {});
+  try {
+    await client.observe('session-1');
+    expect(client.getState('session-1').contextUsages).toEqual([
+      { messageId: 'answer', tokens: 90_000 },
+    ]);
+    listener({
+      type: 'context.usage.updated',
+      usages: [{ messageId: 'answer', tokens: 12_000 }],
+    });
+    expect(client.getState('session-1').contextUsages).toEqual([
+      { messageId: 'answer', tokens: 12_000 },
+    ]);
+    expect(client.getState('session-1').activeTurn).toBeNull();
+    expect(client.getState('session-1').liveMessages).toEqual([]);
+    listener({ type: 'runtime.failed' });
+    expect(client.getState('session-1').contextUsages).toEqual([]);
+  } finally {
+    unsubscribe();
+    client.dispose();
+  }
+});
 
 test('observes a removable queue without inventing an active execution and reconciles placement races', async () => {
   const queued = {
@@ -123,18 +162,24 @@ function protocolWithObservation(
 ): jest.Mocked<AgentProtocol> {
   return {
     cancelSubmission: jest.fn(),
+    compactContext: jest.fn(),
+    steerQueuedInput: jest.fn(),
     cancelTurn: jest.fn(),
     cancelQueuedInput: jest.fn<
       ReturnType<AgentProtocol['cancelQueuedInput']>,
       Parameters<AgentProtocol['cancelQueuedInput']>
     >(async () => 'withdrawn'),
     clearWorkingStorage: jest.fn(),
+    isAccepting: jest.fn(() => true),
+    subscribeAccepting: jest.fn((_listener: () => void) => () => {}),
     deleteSession: jest.fn(),
     deleteTurn: jest.fn(),
+    editUserMessage: jest.fn(),
     forkSession: jest.fn(),
     retryMessage: jest.fn(),
     editMessage: jest.fn(),
     readReasoning: jest.fn(),
+    readToolOutput: jest.fn(),
     selectMessage: jest.fn(),
     getWorkingStorageSize: jest.fn(),
     getSessionStatus: jest.fn<
@@ -144,6 +189,11 @@ function protocolWithObservation(
     subscribeSessionStatus: jest.fn<
       ReturnType<AgentProtocol['subscribeSessionStatus']>,
       Parameters<AgentProtocol['subscribeSessionStatus']>
+    >(() => () => undefined),
+    getSessionStatusIds: jest.fn(() => []),
+    subscribeSessionStatuses: jest.fn<
+      ReturnType<AgentProtocol['subscribeSessionStatuses']>,
+      Parameters<AgentProtocol['subscribeSessionStatuses']>
     >(() => () => undefined),
     observeSession: jest.fn(observeSession),
     renameSession: jest.fn(),
@@ -162,6 +212,36 @@ async function waitForCall(mock: { mock: { calls: unknown[] } }): Promise<void> 
 }
 
 describe('AgentSessionChatClient', () => {
+  test('hands the retry overlay to its reserved message before admission finishes', async () => {
+    let publish!: (event: AgentEvent) => void;
+    const protocol = protocolWithObservation(async (_id, listener) => {
+      publish = listener;
+      return { snapshot: snapshot(), unsubscribe: jest.fn() };
+    });
+    const admission = deferred<void>();
+    protocol.retryMessage.mockImplementation(() => admission.promise);
+    const client = new AgentSessionChatClient(protocol);
+    const unsubscribe = client.subscribe('session-1', () => undefined);
+    await client.observe('session-1');
+    const retry = client.retryMessage({ sessionId: 'session-1', messageId: 'assistant-1' });
+    expect(client.getState('session-1').pendingRetryMessageId).toBe('assistant-1');
+    await waitForCall(protocol.retryMessage);
+    const replacement: AgentMessageView = {
+      ...assistantMessage(),
+      turnId: 'retry-turn',
+      status: 'pending',
+      parts: [],
+    };
+    publish({ type: 'message.created', message: replacement });
+    expect(client.getState('session-1').pendingRetryMessageId).toBeUndefined();
+    expect(client.getState('session-1').isSubmitting).toBe(true);
+    expect(client.getState('session-1').liveMessages).toEqual([replacement]);
+    admission.resolve();
+    await retry;
+    expect(client.getState('session-1').isSubmitting).toBe(false);
+    unsubscribe();
+  });
+
   test('keeps live text on runtime failure and clears the error after refreshing the observation', async () => {
     let publish!: (event: AgentEvent) => void;
     const protocol = protocolWithObservation(async (_id, listener) => {
@@ -198,6 +278,70 @@ describe('AgentSessionChatClient', () => {
     expect(client.getState('session-1').error).toBeUndefined();
     release();
     client.dispose();
+  });
+
+  test('reconciles the mounted transcript after storage recovers automatically', async () => {
+    let publish!: (event: AgentEvent) => void;
+    let current: AgentSessionSnapshot = { ...snapshot(), streamingMessage: assistantMessage() };
+    const protocol = protocolWithObservation(async (_id, listener) => {
+      publish = listener;
+      return { snapshot: current, unsubscribe() {} };
+    });
+    const refreshed = deferred<void>();
+    const onTranscriptChanged = jest.fn().mockImplementationOnce(() => {});
+    onTranscriptChanged.mockImplementation(() => refreshed.resolve());
+    const client = new AgentSessionChatClient(protocol, { onTranscriptChanged });
+    const unsubscribe = client.subscribe('session-1', () => {});
+    try {
+      await client.observe('session-1');
+      expect(client.getState('session-1').liveMessages).toEqual([assistantMessage()]);
+      current = snapshot();
+      publish({ type: 'runtime.recovered' });
+      await refreshed.promise;
+      expect(client.getState('session-1')).toMatchObject({
+        liveMessages: [],
+        status: 'ready',
+      });
+      expect(protocol.observeSession).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      client.dispose();
+    }
+  });
+
+  test('clears stale observation on runtime.failed so submitting a message reobserves and recovers state', async () => {
+    let publish!: (event: AgentEvent) => void;
+    const protocol = protocolWithObservation(async (_id, listener) => {
+      publish = listener;
+      return { snapshot: snapshot(), unsubscribe() {} };
+    });
+    const client = new AgentSessionChatClient(protocol);
+    const unsubscribe = client.subscribe('session-1', () => {});
+    try {
+      await client.observe('session-1');
+      publish({ type: 'runtime.failed', retryable: false });
+      expect(client.getState('session-1')).toMatchObject({
+        status: 'error',
+        error: { view: { code: 'EXECUTION_UNAVAILABLE', retryable: false } },
+      });
+
+      await client.submitMessage({
+        sessionId: 'session-1',
+        userMessageId: 'user-2',
+        assistantMessageId: 'assistant-2',
+        parts: [{ type: 'text', text: 'Retry after failure' }],
+      });
+
+      expect(protocol.observeSession).toHaveBeenCalledTimes(2);
+      expect(protocol.submitMessage).toHaveBeenCalledTimes(1);
+      expect(client.getState('session-1')).toMatchObject({
+        status: 'ready',
+      });
+      expect(client.getState('session-1').error).toBeUndefined();
+    } finally {
+      unsubscribe();
+      client.dispose();
+    }
   });
 
   test('admits a follow-up without replacing the streaming turn and keeps retries blocked', async () => {
@@ -288,6 +432,7 @@ describe('AgentSessionChatClient', () => {
     const client = new AgentSessionChatClient(protocol);
     const release = client.subscribe('session-1', () => undefined);
     await client.observe('session-1');
+    const originalRevision = client.getState('session-1').transcriptRevision;
     expect(client.getState('session-1').liveMessages[0]?.parts[0]).toMatchObject({
       text: 'before',
     });
@@ -309,6 +454,7 @@ describe('AgentSessionChatClient', () => {
 
     await client.resumeObservedSessions();
     expect(protocol.observeSession).toHaveBeenCalledTimes(2);
+    expect(client.getState('session-1').transcriptRevision).toBe((originalRevision ?? 0) + 1);
     expect(client.getState('session-1').liveMessages[0]?.parts[0]).toMatchObject({
       text: 'before and after',
     });
@@ -379,6 +525,7 @@ describe('AgentSessionChatClient', () => {
     await client.observe('session-1');
     await client.refresh('session-1');
     expect(client.getState('session-1').isSubmitting).toBe(true);
+    expect(client.getState('session-1').pendingRetryMessageId).toBe('assistant-1');
     await expect(
       client.retryMessage({ sessionId: 'session-1', messageId: 'assistant-1' }),
     ).rejects.toMatchObject({ view: { code: 'SESSION_BUSY' } });
@@ -393,12 +540,13 @@ describe('AgentSessionChatClient', () => {
     rejectRetry(new Error('preflight failed'));
     await rejected;
     expect(client.getState('session-1').isSubmitting).toBe(false);
+    expect(client.getState('session-1').pendingRetryMessageId).toBeUndefined();
     expect(protocol.retryMessage).toHaveBeenCalledTimes(1);
     expect(protocol.submitMessage).not.toHaveBeenCalled();
     unsubscribe();
   });
 
-  test('keeps the original answer visible while a new branch is admitted, across a refresh', async () => {
+  test('keeps explicit model selection outside the retry overlay across a refresh', async () => {
     const protocol = protocolWithObservation(async () => ({
       snapshot: snapshot(),
       unsubscribe: jest.fn(),
@@ -412,14 +560,59 @@ describe('AgentSessionChatClient', () => {
     );
     const client = new AgentSessionChatClient(protocol);
     const unsubscribe = client.subscribe('session-1', () => undefined);
-    const retry = client.retryMessage({ sessionId: 'session-1', messageId: 'assistant-1' });
+    const retry = client.retryMessage({
+      sessionId: 'session-1',
+      messageId: 'assistant-1',
+      modelId: createUniqueModelId('provider', 'other'),
+    });
+
+    expect(client.getState('session-1').isSubmitting).toBe(true);
+    await client.refresh('session-1');
+    expect(client.getState('session-1').isSubmitting).toBe(true);
+    expect(client.getState('session-1').pendingRetryMessageId).toBeUndefined();
+
+    admitRetry();
+    await retry;
+    expect(client.getState('session-1').isSubmitting).toBe(false);
+    unsubscribe();
+  });
+
+  test('admits an edit while the original exchange stays visible', async () => {
+    const protocol = protocolWithObservation(async () => ({
+      snapshot: snapshot(),
+      unsubscribe: jest.fn(),
+    }));
+    const changed: string[] = [];
+    let admitEdit!: () => void;
+    protocol.editUserMessage.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          admitEdit = () => resolve();
+        }),
+    );
+    const client = new AgentSessionChatClient(protocol, {
+      onTranscriptChanged: (sessionId) => changed.push(sessionId),
+    });
+    const unsubscribe = client.subscribe('session-1', () => undefined);
+    const edit = client.editUserMessage({
+      sessionId: 'session-1',
+      messageId: 'user-1',
+      text: 'Edited question',
+    });
 
     expect(client.getState('session-1').isSubmitting).toBe(true);
     await client.refresh('session-1');
     expect(client.getState('session-1').isSubmitting).toBe(true);
 
-    admitRetry();
-    await retry;
+    changed.length = 0;
+    admitEdit();
+    await edit;
+    expect(protocol.editUserMessage).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      messageId: 'user-1',
+      text: 'Edited question',
+    });
+    expect(changed).toEqual(['session-1']);
     expect(client.getState('session-1').isSubmitting).toBe(false);
     unsubscribe();
   });
@@ -575,6 +768,33 @@ describe('AgentSessionChatClient', () => {
     expect(onTranscriptChanged).toHaveBeenCalledWith('session-1');
   });
 
+  test('distinguishes initial snapshots from refreshes and preserves initial transcriptRevision', async () => {
+    const firstSnapshot = snapshot();
+    const protocol = protocolWithObservation(async () => ({
+      snapshot: firstSnapshot,
+      unsubscribe: jest.fn(),
+    }));
+    const onSnapshotInstalled = jest.fn();
+    const onTranscriptChanged = jest.fn();
+    const client = new AgentSessionChatClient(protocol, {
+      onSnapshotInstalled,
+      onTranscriptChanged,
+    });
+
+    await client.observe('session-1');
+    expect(onSnapshotInstalled).toHaveBeenCalledWith('session-1', firstSnapshot, {
+      isRefresh: false,
+    });
+    expect(onTranscriptChanged).not.toHaveBeenCalled();
+    expect(client.getState('session-1').transcriptRevision).toBe(0);
+
+    await client.refresh('session-1');
+    expect(onSnapshotInstalled).toHaveBeenLastCalledWith('session-1', firstSnapshot, {
+      isRefresh: true,
+    });
+    expect(client.getState('session-1').transcriptRevision).toBe(1);
+  });
+
   test('invalidates Session queries when a user message advances conversation activity', async () => {
     let listener: ((event: AgentEvent) => void) | undefined;
     const protocol = protocolWithObservation(async (_sessionId, nextListener) => {
@@ -629,6 +849,7 @@ describe('AgentSessionChatClient', () => {
     const client = new AgentSessionChatClient(protocol, { onTranscriptChanged });
     await client.observe('session-1');
     onTranscriptChanged.mockClear();
+    const revision = client.getState('session-1').transcriptRevision ?? 0;
     const second = { ...assistantMessage(), id: 'assistant-2' };
     listener?.({ type: 'message.created', message: userMessage() });
     listener?.({ type: 'message.created', message: assistantMessage() });
@@ -640,8 +861,10 @@ describe('AgentSessionChatClient', () => {
       message: { ...assistantMessage(), status: 'success' },
     });
     expect(onTranscriptChanged).not.toHaveBeenCalled();
+    expect(client.getState('session-1').transcriptRevision).toBe(revision);
     listener?.({ type: 'message.finalized', message: { ...second, status: 'success' } });
     expect(onTranscriptChanged).toHaveBeenCalledTimes(1);
+    expect(client.getState('session-1').transcriptRevision).toBe(revision + 1);
   });
 
   test('drops a deleted turn from live state and refreshes the durable transcript', async () => {
@@ -666,13 +889,51 @@ describe('AgentSessionChatClient', () => {
 
     onTranscriptChanged.mockClear();
     onSessionChanged.mockClear();
+    const revisionBeforeDelete = client.getState('session-1').transcriptRevision ?? 0;
     listener?.({ type: 'turn.deleted', turnId: 'turn-1', messageIds: ['user-1', 'assistant-1'] });
 
     // The rows are gone from the live overlay, so the refetched window is the
     // only thing left describing the transcript.
     expect(client.getState('session-1').liveMessages).toEqual([]);
+    expect(client.getState('session-1').transcriptRevision).toBe(revisionBeforeDelete + 1);
     expect(onTranscriptChanged).toHaveBeenCalledWith('session-1');
     expect(onSessionChanged).toHaveBeenCalledWith('session-1');
+  });
+
+  test('a branch deletion retains the question and other answers sharing its turn', async () => {
+    let listener: ((event: AgentEvent) => void) | undefined;
+    const protocol = protocolWithObservation(async (_sessionId, nextListener) => {
+      listener = nextListener;
+      return { snapshot: snapshot(), unsubscribe: jest.fn() };
+    });
+    const client = new AgentSessionChatClient(protocol);
+    await client.observe('session-1');
+    listener?.({ type: 'message.created', message: userMessage() });
+    listener?.({ type: 'message.finalized', message: assistantMessage() });
+    listener?.({
+      type: 'message.finalized',
+      message: { ...assistantMessage(), id: 'another-answer' },
+    });
+    listener?.({
+      type: 'turn.updated',
+      turn: {
+        id: 'turn-1',
+        sessionId: 'session-1',
+        assistantMessageId: 'assistant-1',
+        status: 'completed',
+        error: null,
+        startedAt: '2026-09-22T00:00:00.000Z',
+        endedAt: '2026-09-22T00:00:01.000Z',
+      },
+    });
+    const revisionBeforeDelete = client.getState('session-1').transcriptRevision ?? 0;
+    listener?.({ type: 'messages.deleted', messageIds: ['another-answer'] });
+    expect(client.getState('session-1').transcriptRevision).toBe(revisionBeforeDelete + 1);
+    expect(client.getState('session-1').activeTurn?.assistantMessageId).toBe('assistant-1');
+    expect(client.getState('session-1').liveMessages.map(({ id }) => id)).toEqual([
+      'user-1',
+      'assistant-1',
+    ]);
   });
 
   test('cancels the active turn with the correlated session and turn ids', async () => {
@@ -738,7 +999,7 @@ describe('AgentSessionChatClient', () => {
     },
   );
 
-  test('stops a submission the Host is still admitting and releases the composer', async () => {
+  test('stops a submission after leaving and reopening the session during admission', async () => {
     const protocol = protocolWithObservation(async () => ({
       snapshot: snapshot(),
       unsubscribe: jest.fn(),
@@ -765,6 +1026,9 @@ describe('AgentSessionChatClient', () => {
     });
     const rejected = expect(submission).rejects.toMatchObject({ view: { code: 'CANCELLED' } });
     await waitForCall(protocol.submitMessage);
+    unsubscribe();
+    const release = client.subscribe('session-1', jest.fn());
+    expect(client.getState('session-1').isSubmitting).toBe(true);
 
     await client.cancelTurn('session-1');
     await client.cancelTurn('session-1');
@@ -776,7 +1040,7 @@ describe('AgentSessionChatClient', () => {
     expect(client.getState('session-1').isSubmitting).toBe(false);
     await client.cancelTurn('session-1');
     expect(protocol.cancelSubmission).toHaveBeenCalledTimes(1);
-    unsubscribe();
+    release();
   });
 
   test('never submits when stopped before the Host receives the submission', async () => {
@@ -905,8 +1169,10 @@ describe('AgentSessionChatClient', () => {
   });
 
   test.each([
-    [400_000, 200],
-    [8_000_000, 3000],
+    [2_000, 100],
+    [30_000, 200],
+    [75_000, 500],
+    [600_000, 3000],
   ])(
     'spaces out %i characters without postponing an existing %i ms deadline',
     async (length, interval) => {
@@ -1131,6 +1397,98 @@ describe('AgentSessionChatClient', () => {
     }
   });
 
+  test.each(['message', 'turn', 'both'] as const)(
+    'unlocks the session after receiving terminal state for %s',
+    async (received) => {
+      const assistant = assistantMessage();
+      const activeTurn: AgentTurnView = {
+        assistantMessageId: assistant.id,
+        endedAt: null,
+        error: null,
+        id: 'turn-1',
+        sessionId: assistant.sessionId,
+        startedAt: assistant.createdAt,
+        status: 'running',
+      };
+      let current: AgentSessionSnapshot = {
+        ...snapshot(),
+        activeTurn,
+        streamingMessage: assistant,
+      };
+      let publish!: (event: AgentEvent) => void;
+      const protocol = protocolWithObservation(async (_id, listener) => {
+        publish = listener;
+        return { snapshot: current, unsubscribe() {} };
+      });
+      const client = new AgentSessionChatClient(protocol);
+      const release = client.subscribe(assistant.sessionId, () => {});
+      try {
+        await client.observe(assistant.sessionId);
+        expect(isAgentSessionBusy(client.getState(assistant.sessionId))).toBe(true);
+
+        current = snapshot();
+        if (received !== 'turn')
+          publish({ type: 'message.finalized', message: { ...assistant, status: 'success' } });
+        if (received !== 'message')
+          publish({
+            type: 'turn.updated',
+            turn: { ...activeTurn, status: 'completed', endedAt: '2026-08-25T00:00:01.000Z' },
+          });
+        await Promise.resolve();
+        await client.observe(assistant.sessionId);
+
+        expect(isAgentSessionBusy(client.getState(assistant.sessionId))).toBe(false);
+        expect(protocol.observeSession).toHaveBeenCalledTimes(received === 'both' ? 1 : 2);
+      } finally {
+        release();
+        client.dispose();
+      }
+    },
+  );
+
+  test('reobserves a terminal turn when an unrelated live answer still looks active', async () => {
+    const assistant = assistantMessage();
+    const sibling = { ...assistant, id: 'assistant-2' };
+    const turn: AgentTurnView = {
+      assistantMessageId: assistant.id,
+      endedAt: null,
+      error: null,
+      id: assistant.turnId!,
+      sessionId: assistant.sessionId,
+      startedAt: assistant.createdAt,
+      status: 'running',
+    };
+    let current: AgentSessionSnapshot = {
+      ...snapshot(),
+      activeTurn: turn,
+      streamingMessage: assistant,
+      additionalMessages: [sibling],
+    };
+    let publish!: (event: AgentEvent) => void;
+    const protocol = protocolWithObservation(async (_id, listener) => {
+      publish = listener;
+      return { snapshot: current, unsubscribe() {} };
+    });
+    const client = new AgentSessionChatClient(protocol);
+    const release = client.subscribe(assistant.sessionId, () => {});
+    try {
+      await client.observe(assistant.sessionId);
+      current = snapshot();
+      publish({ type: 'message.finalized', message: { ...assistant, status: 'success' } });
+      publish({
+        type: 'turn.updated',
+        turn: { ...turn, status: 'completed', endedAt: assistant.updatedAt },
+      });
+      await Promise.resolve();
+      await client.observe(assistant.sessionId);
+      expect(isAgentSessionBusy(client.getState(assistant.sessionId))).toBe(false);
+      expect(protocol.observeSession).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      client.dispose();
+    }
+  });
+
   test('drops terminal live copies once the durable transcript contains the same versions', async () => {
     let listener: ((event: AgentEvent) => void) | undefined;
     const protocol = protocolWithObservation(async (_sessionId, nextListener) => {
@@ -1205,7 +1563,7 @@ describe('AgentSessionChatClient', () => {
     client.dispose();
   });
 
-  test('keeps a regenerated question live while its new answer runs', async () => {
+  test('keeps a regenerated question and its previous answer live while its new answer runs', async () => {
     let publish!: (event: AgentEvent) => void;
     const protocol = protocolWithObservation(async (_sessionId, listener) => {
       publish = listener;
@@ -1214,20 +1572,23 @@ describe('AgentSessionChatClient', () => {
     const client = new AgentSessionChatClient(protocol);
     await client.observe('session-1');
     const question = userMessage();
+    const previous = { ...assistantMessage(), parentId: question.id, status: 'success' as const };
     const answer = { ...assistantMessage(), id: 'assistant-2', parentId: question.id };
     publish({ type: 'message.created', message: question });
+    publish({ type: 'message.created', message: previous });
     publish({ type: 'message.created', message: answer });
 
     // A page read before the regeneration still holds the question with its earlier answer.
-    client.reconcilePersistedMessages('session-1', [question]);
+    client.reconcilePersistedMessages('session-1', [question, previous]);
     expect(client.getState('session-1').liveMessages.map(({ id }) => id)).toEqual([
       question.id,
+      previous.id,
       answer.id,
     ]);
 
     const settled = { ...answer, status: 'success' as const };
     publish({ type: 'message.finalized', message: settled });
-    client.reconcilePersistedMessages('session-1', [question, settled]);
+    client.reconcilePersistedMessages('session-1', [question, previous, settled]);
     expect(client.getState('session-1').liveMessages).toEqual([]);
     client.dispose();
   });
@@ -1307,5 +1668,30 @@ describe('AgentSessionChatClient', () => {
       error: new Error('observation failed'),
       status: 'error',
     });
+  });
+
+  test('getState returns a shared frozen idle snapshot without creating a session entry', () => {
+    const protocol = protocolWithObservation(async () => ({
+      snapshot: snapshot(),
+      unsubscribe: jest.fn(),
+    }));
+    const client = new AgentSessionChatClient(protocol);
+
+    const first = client.getState('unobserved-session');
+    const second = client.getState('unobserved-session');
+    const other = client.getState('another-unobserved-session');
+
+    expect(first).toBe(second);
+    expect(first).toBe(other);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(first).toMatchObject({
+      activeTurn: null,
+      liveMessages: [],
+      pendingApprovals: [],
+      pendingQuestion: null,
+      queuedInputs: [],
+      status: 'idle',
+    });
+    expect(client['sessions'].size).toBe(0);
   });
 });

@@ -11,7 +11,16 @@ import m0009 from '../../../../migrations/sqlite-drizzle/0009_painting_boards.sq
 import m0010 from '../../../../migrations/sqlite-drizzle/0010_fearless_jubilee.sql';
 import m0011 from '../../../../migrations/sqlite-drizzle/0011_file_library.sql';
 import m0012 from '../../../../migrations/sqlite-drizzle/0012_message_tree.sql';
-import m0013 from '../../../../migrations/sqlite-drizzle/0013_boring_stingray.sql';
+import m0013 from '../../../../migrations/sqlite-drizzle/0013_agent_session_branches.sql';
+import m0014 from '../../../../migrations/sqlite-drizzle/0014_desktop_connection_alias.sql';
+import m0015 from '../../../../migrations/sqlite-drizzle/0015_managed_remote_id.sql';
+import m0016 from '../../../../migrations/sqlite-drizzle/0016_agent_session_model.sql';
+import m0017 from '../../../../migrations/sqlite-drizzle/0017_agent_message_resource_index.sql';
+import m0018 from '../../../../migrations/sqlite-drizzle/0018_agent_session_message_parts.sql';
+import m0019 from '../../../../migrations/sqlite-drizzle/0019_agent_session_timeline_pos.sql';
+import m0020 from '../../../../migrations/sqlite-drizzle/0020_agent_session_family_and_file_indexes.sql';
+import m0021 from '../../../../migrations/sqlite-drizzle/0021_desktop_connection_relay.sql';
+import m0022 from '../../../../migrations/sqlite-drizzle/0022_preset_message.sql';
 import journal from '../../../../migrations/sqlite-drizzle/meta/_journal.json';
 
 // Expo SQLite migrations must be bundled into JS; unlike the desktop main
@@ -36,5 +45,14 @@ export const migrations = {
     m0011,
     m0012,
     m0013,
+    m0014,
+    m0015,
+    m0016,
+    m0017,
+    m0018,
+    m0019,
+    m0020,
+    m0021,
+    m0022,
   },
 };

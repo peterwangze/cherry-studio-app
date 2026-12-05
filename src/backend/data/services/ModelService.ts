@@ -1,12 +1,19 @@
-import { and, asc, eq, inArray, type SQL } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, inArray, type SQL, sql } from 'drizzle-orm';
 
 import { application } from '@/backend/core/application/Application';
+import { publishDataApiChanges } from '@/backend/data/dataApiChanges';
 import type { Database } from '@/backend/data/db/DbService';
-import { agentTable, monotonicUpdateTimestamp } from '@/backend/data/db/schemas';
+import {
+  createSqliteRowDecoder,
+  readSqliteRows,
+  sqliteSelection,
+} from '@/backend/data/db/readSqliteRows';
+import { agentSessionTable, agentTable, monotonicUpdateTimestamp } from '@/backend/data/db/schemas';
 import type { InsertUserModelRow, UserModelRow } from '@/backend/data/db/schemas/userModel';
 import { userModelTable } from '@/backend/data/db/schemas/userModel';
 import { userProviderTable } from '@/backend/data/db/schemas/userProvider';
 import { DataApiErrorFactory, ErrorCode } from '@/shared/data/api/errors';
+import type { OrderRequest } from '@/shared/data/api/schemas/endpointHelpers';
 import type {
   CreateModelDto,
   ModelListQuery,
@@ -21,6 +28,7 @@ import {
 } from '@/shared/data/types/model';
 import { deepEqual } from '@/shared/utils/deepEqual';
 
+import { assertUserOwnedProvider, guardMethods, providerSettingsChecks } from './managedResources';
 import { assertCustomProviderModelEndpointTypes } from './providerModelEndpointIntegrity';
 import {
   createCustomModel,
@@ -28,7 +36,7 @@ import {
   mergePresetModel,
   providerRegistryService,
 } from './ProviderRegistryService';
-import { insertManyWithOrderKey, insertWithOrderKey } from './utils/orderKey';
+import { applyScopedMoves, insertManyWithOrderKey, insertWithOrderKey } from './utils/orderKey';
 
 const sqliteBatchSize = 500;
 const sqliteMaxVariables = 999;
@@ -87,6 +95,15 @@ type ModelProviderConfig = {
   defaultChatEndpoint?: EndpointType | null;
   presetProviderId?: string | null;
 };
+
+const modelSelection = sqliteSelection(getTableColumns(userModelTable));
+const decodeModelRow = createSqliteRowDecoder(userModelTable);
+const providerConfigColumns = {
+  providerId: userProviderTable.providerId,
+  presetProviderId: userProviderTable.presetProviderId,
+  defaultChatEndpoint: userProviderTable.defaultChatEndpoint,
+};
+const providerConfigSelection = sqliteSelection(providerConfigColumns);
 
 export const UPDATE_MODEL_FIELD_MAP: (UpdateField | [UpdateField, keyof InsertUserModelRow])[] = [
   'name',
@@ -187,6 +204,22 @@ function lookupStoredModel(
   return registryData;
 }
 
+function resolveLegacyMimoApiModelId(
+  row: UserModelRow,
+  providerConfig?: ModelProviderConfig,
+): string | undefined {
+  return row.presetModelId === row.modelId &&
+    (row.providerId === 'mimo' || providerConfig?.presetProviderId === 'mimo')
+    ? LEGACY_MIMO_API_MODEL_IDS.get(row.modelId)
+    : undefined;
+}
+
+function materializeStoredModel(row: UserModelRow, providerConfig?: ModelProviderConfig): Model {
+  const baseline = createCustomModel(row.providerId, row.modelId);
+  const legacyMimoApiModelId = resolveLegacyMimoApiModelId(row, providerConfig);
+  return applyStoredFields(baseline, row, legacyMimoApiModelId ?? row.modelId);
+}
+
 function enrichModelFromRegistry(row: UserModelRow, providerConfig?: ModelProviderConfig): Model {
   const registryData = lookupStoredModel(row, providerConfig);
 
@@ -203,11 +236,7 @@ function enrichModelFromRegistry(row: UserModelRow, providerConfig?: ModelProvid
   const baseline = row.presetModelId
     ? (registryBaseline ?? createCustomModel(row.providerId, row.modelId))
     : createCustomModel(row.providerId, row.modelId);
-  const legacyMimoApiModelId =
-    row.presetModelId === row.modelId &&
-    (row.providerId === 'mimo' || providerConfig?.presetProviderId === 'mimo')
-      ? LEGACY_MIMO_API_MODEL_IDS.get(row.modelId)
-      : undefined;
+  const legacyMimoApiModelId = resolveLegacyMimoApiModelId(row, providerConfig);
   const model = applyStoredFields(
     baseline,
     row,
@@ -405,10 +434,6 @@ export class ModelService {
     return application.get('PreferenceService');
   }
 
-  private get db() {
-    return this.dbService.getDb();
-  }
-
   private async getProviderConfigs(
     providerIds: readonly string[],
     db?: Database,
@@ -420,21 +445,41 @@ export class ModelService {
     );
     const configs = new Map<string, ModelProviderConfig>();
     for (const ids of chunks(customIds, sqliteBatchSize)) {
+      const where = inArray(userProviderTable.providerId, ids);
       // react-doctor-disable-next-line async-await-in-loop -- chunks respect SQLite's variable limit
-      const rows = await (db ?? this.db)
-        .select({
-          providerId: userProviderTable.providerId,
-          presetProviderId: userProviderTable.presetProviderId,
-          defaultChatEndpoint: userProviderTable.defaultChatEndpoint,
-        })
-        .from(userProviderTable)
-        .where(inArray(userProviderTable.providerId, ids));
+      const rows = await (db
+        ? db.select(providerConfigColumns).from(userProviderTable).where(where)
+        : this.dbService.withRead((sqlite) =>
+            readSqliteRows<ModelProviderConfig & { providerId: string }>(
+              sqlite,
+              sql`SELECT ${providerConfigSelection} FROM ${userProviderTable} WHERE ${where}`,
+            ),
+          ));
       for (const row of rows) configs.set(row.providerId, row);
     }
     return configs;
   }
 
-  private async enrichModels(rows: UserModelRow[]): Promise<Model[]> {
+  private async ensureRegistryReady(): Promise<void> {
+    if (providerRegistryService.isReady()) return;
+    if (application.current?.container.has('ProviderRegistryUpdaterService')) {
+      await application.get('ProviderRegistryUpdaterService').ensureReady();
+    }
+    providerRegistryService.assertReady();
+  }
+
+  private async enrichModels(
+    rows: UserModelRow[],
+    options?: { allowStoredFallback?: boolean },
+  ): Promise<Model[]> {
+    if (rows.length === 0) return [];
+    if (!providerRegistryService.isReady()) {
+      if (options?.allowStoredFallback) {
+        const configs = await this.getProviderConfigs(rows.map((row) => row.providerId));
+        return rows.map((row) => materializeStoredModel(row, configs.get(row.providerId)));
+      }
+      await this.ensureRegistryReady();
+    }
     const configs = await this.getProviderConfigs(rows.map((row) => row.providerId));
     return rows.map((row) => enrichModelFromRegistry(row, configs.get(row.providerId)));
   }
@@ -446,6 +491,9 @@ export class ModelService {
 
   async list(query: ModelListQuery = {}): Promise<Model[]> {
     const conditions: SQL[] = [];
+    if (query.id) {
+      conditions.push(eq(userModelTable.id, query.id));
+    }
     if (query.providerId) {
       conditions.push(eq(userModelTable.providerId, query.providerId));
     }
@@ -453,32 +501,35 @@ export class ModelService {
       conditions.push(eq(userModelTable.isEnabled, query.enabled));
     }
 
-    const rows = await this.db
-      .select()
-      .from(userModelTable)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(asc(userModelTable.providerId), asc(userModelTable.orderKey));
-    const models = await this.enrichModels(rows);
+    const rows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows(
+        sqlite,
+        sql`SELECT ${modelSelection} FROM ${userModelTable}
+        WHERE ${and(...conditions) ?? sql`1 = 1`}
+        ORDER BY ${asc(userModelTable.providerId)}, ${asc(userModelTable.orderKey)}`,
+      ),
+    );
+    const models = await this.enrichModels(rows.map(decodeModelRow), { allowStoredFallback: true });
     return query.capability
       ? models.filter((model) => model.capabilities.includes(query.capability as never))
       : models;
   }
 
   async getById(id: string): Promise<Model | null> {
-    const [row] = await this.db
-      .select()
-      .from(userModelTable)
-      .where(eq(userModelTable.id, id))
-      .limit(1);
+    const [row] = await this.dbService.withReadDb((db) =>
+      db.select().from(userModelTable).where(eq(userModelTable.id, id)).limit(1),
+    );
     return row ? (await this.enrichModels([row]))[0] : null;
   }
 
   async getByKey(providerId: string, modelId: string): Promise<Model> {
-    const [row] = await this.db
-      .select()
-      .from(userModelTable)
-      .where(and(eq(userModelTable.providerId, providerId), eq(userModelTable.modelId, modelId)))
-      .limit(1);
+    const [row] = await this.dbService.withReadDb((db) =>
+      db
+        .select()
+        .from(userModelTable)
+        .where(and(eq(userModelTable.providerId, providerId), eq(userModelTable.modelId, modelId)))
+        .limit(1),
+    );
     if (!row) {
       throw DataApiErrorFactory.notFound('Model', `${providerId}/${modelId}`);
     }
@@ -635,6 +686,10 @@ export class ModelService {
 
     await this.dbService.withWriteTx(async (tx) => {
       await tx
+        .update(agentSessionTable)
+        .set({ updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt) })
+        .where(eq(agentSessionTable.model, id));
+      await tx
         .update(agentTable)
         .set({ updatedAt: monotonicUpdateTimestamp(agentTable.updatedAt) })
         .where(eq(agentTable.model, id));
@@ -679,7 +734,12 @@ export class ModelService {
       }
 
       for (const idChunk of chunks(ids, sqliteBatchSize)) {
-        // Keep Agent row versions ahead of the FK's model -> null cascade.
+        // Keep Agent and Session row versions ahead of the FK's model -> null cascade.
+        // react-doctor-disable-next-line async-await-in-loop -- chunks avoid SQLite's variable limit
+        await tx
+          .update(agentSessionTable)
+          .set({ updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt) })
+          .where(inArray(agentSessionTable.model, idChunk));
         // react-doctor-disable-next-line async-await-in-loop -- chunks avoid SQLite's variable limit
         await tx
           .update(agentTable)
@@ -704,6 +764,25 @@ export class ModelService {
       added: await this.enrichModels(result.inserted),
       removedIds: result.removedIds,
     };
+  }
+
+  async reorder(id: UniqueModelId, anchor: OrderRequest): Promise<void> {
+    await this.reorderBatch([{ anchor, id }]);
+  }
+
+  async reorderBatch(moves: { anchor: OrderRequest; id: UniqueModelId }[]): Promise<void> {
+    if (moves.length === 0) {
+      return;
+    }
+
+    await this.dbService.withWriteTx((tx) =>
+      applyScopedMoves(tx, userModelTable, moves, {
+        pkColumn: userModelTable.id,
+        scopeColumn: userModelTable.providerId,
+      }),
+    );
+
+    publishDataApiChanges(['/models']);
   }
 
   async createFromRegistry(
@@ -731,10 +810,19 @@ export class ModelService {
     if (ids.length === 0) {
       return result;
     }
-    const rows = await this.db.select().from(userModelTable).where(inArray(userModelTable.id, ids));
-    const configs = providerRegistryService.isReady()
-      ? await this.getProviderConfigs(rows.map((row) => row.providerId))
-      : new Map<string, ModelProviderConfig>();
+    const { rows, configs } = await this.dbService.withReadDb(async (db) => {
+      const modelRows = await db
+        .select()
+        .from(userModelTable)
+        .where(inArray(userModelTable.id, ids));
+      const providerConfigs = providerRegistryService.isReady()
+        ? await this.getProviderConfigs(
+            modelRows.map((row) => row.providerId),
+            db,
+          )
+        : new Map<string, ModelProviderConfig>();
+      return { rows: modelRows, configs: providerConfigs };
+    });
     for (const row of rows) {
       // History can display stored names before the first catalog download completes.
       const name = providerRegistryService.isReady()
@@ -841,7 +929,12 @@ export class ModelService {
       );
       const removedIds: string[] = [];
       for (const idChunk of chunks(removableIds, sqliteBatchSize)) {
-        // Keep Agent row versions ahead of the FK's model -> null cascade.
+        // Keep Agent and Session row versions ahead of the FK's model -> null cascade.
+        // react-doctor-disable-next-line async-await-in-loop -- chunks avoid SQLite's variable limit
+        await tx
+          .update(agentSessionTable)
+          .set({ updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt) })
+          .where(inArray(agentSessionTable.model, idChunk));
         // react-doctor-disable-next-line async-await-in-loop -- chunks avoid SQLite's variable limit
         await tx
           .update(agentTable)
@@ -883,12 +976,60 @@ export class ModelService {
       this.preferenceService.get('agent.default_model_id'),
       this.preferenceService.get('agent.session_naming.model_id'),
       this.preferenceService.get('feature.paintings.default_model_id'),
-      this.preferenceService.get('feature.quick_assistant.model_id'),
       this.preferenceService.get('feature.translate.model_id'),
     ]);
     return new Set(values.filter((id): id is string => typeof id === 'string' && id.length > 0));
   }
 }
+
+function assertAnchorUserOwnedProvider(anchor: OrderRequest): void {
+  if ('before' in anchor) {
+    assertUserOwnedProvider(anchor.before);
+  } else if ('after' in anchor) {
+    assertUserOwnedProvider(anchor.after);
+  }
+}
+
+// The organization supplies an enterprise profile's models.
+guardMethods(
+  ModelService,
+  providerSettingsChecks<ModelService>('model', [
+    'create',
+    'batchCreate',
+    'createDtos',
+    'update',
+    'bulkUpdate',
+    'delete',
+    'deleteByKey',
+    'bulkDelete',
+    'reconcileProviderModels',
+    'reorder',
+    'reorderBatch',
+    'createFromRegistry',
+  ]),
+);
+
+guardMethods(ModelService, {
+  create: (input) => assertUserOwnedProvider(input.providerId),
+  batchCreate: (inputs) => inputs.forEach((input) => assertUserOwnedProvider(input.providerId)),
+  createDtos: (inputs) => inputs.forEach((input) => assertUserOwnedProvider(input.providerId)),
+  update: (id) => assertUserOwnedProvider(id),
+  bulkUpdate: (inputs) => inputs.forEach((input) => assertUserOwnedProvider(input.providerId)),
+  delete: (id) => assertUserOwnedProvider(id),
+  deleteByKey: (id) => assertUserOwnedProvider(id),
+  bulkDelete: (inputs) => inputs.forEach((input) => assertUserOwnedProvider(input.providerId)),
+  reconcileProviderModels: (id) => assertUserOwnedProvider(id),
+  reorder: (id, anchor) => {
+    assertUserOwnedProvider(id);
+    assertAnchorUserOwnedProvider(anchor);
+  },
+  reorderBatch: (moves) =>
+    moves.forEach((move) => {
+      assertUserOwnedProvider(move.id);
+      assertAnchorUserOwnedProvider(move.anchor);
+    }),
+  createFromRegistry: (input) => assertUserOwnedProvider(input.providerId),
+});
 
 export const modelService = new ModelService();
 

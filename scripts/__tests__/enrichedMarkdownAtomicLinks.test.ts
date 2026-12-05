@@ -36,4 +36,45 @@ describe('Enriched Markdown atomic link patch', () => {
       '+      if (existing.range.location < NSMaxRange(newRange.range) && existingEnd > newRange.range.location)',
     );
   });
+
+  test('bounds the detector scan by the text remaining after an atomic link deletion', () => {
+    const words = readFileSync(
+      'node_modules/react-native-enriched-markdown/ios/input/ENRMWordsUtils.mm',
+      'utf8',
+    );
+    expect(words).toContain('range.location == NSNotFound');
+    expect(words).toContain('NSUInteger start = MIN(range.location, textLength)');
+    expect(words).toMatch(
+      /NSUInteger left = start;\s*if \(left > 0\) \{\s*NSRange searchRange = NSMakeRange\(0, left\);\s*NSRange whitespaceHit = \[text rangeOfCharacterFromSet:whitespace options:NSBackwardsSearch range:searchRange\];/,
+    );
+    expect(words).toContain('NSUInteger right = start + MIN(range.length, textLength - start)');
+  });
+
+  test('delivers link-label escaping in both native serializers', () => {
+    const android = filePatch(
+      'android/src/main/java/com/swmansion/enriched/markdown/input/formatting/MarkdownSerializer.kt',
+    );
+    expect(android).toContain('+    var isInsideLink = false');
+    expect(android).toContain(
+      String.raw`+          markdown.append(fragment.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]"))`,
+    );
+    expect(android).toContain(
+      '+      if (event.type == StyleType.LINK) isInsideLink = event.isOpening',
+    );
+
+    const ios = filePatch('ios/input/ENRMMarkdownSerializer.mm');
+    expect(ios).toContain('+  BOOL isInsideLink = NO;');
+    expect(ios).toContain(
+      String.raw`+        fragment = [fragment stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];`,
+    );
+    expect(ios).toContain(
+      String.raw`+        fragment = [fragment stringByReplacingOccurrencesOfString:@"[" withString:@"\\["];`,
+    );
+    expect(ios).toContain(
+      String.raw`+        fragment = [fragment stringByReplacingOccurrencesOfString:@"]" withString:@"\\]"];`,
+    );
+    expect(ios).toContain(
+      '+    if (event.type == ENRMInputStyleTypeLink) isInsideLink = event.isOpening;',
+    );
+  });
 });

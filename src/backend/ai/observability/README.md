@@ -3,6 +3,11 @@
 Mobile captures diagnostic metadata in ordinary app operation, including development builds. Capture has no developer-mode gate. Tracing itself has no upload destination; the user can export
 or submit selected metadata through the diagnostic bundle screen.
 
+Each trace snapshots the initiating data profile, admitted account and native/JavaScript version
+context in `environment`. Child spans and terminal revisions preserve that snapshot across account
+changes. Historical records without it remain unattributed; export never applies the submitting
+account to past requests. See [Diagnostics](../../services/diagnostics/README.md) for field semantics.
+
 ## Ownership and coverage
 
 `TraceStorageService` is a PostReady lifecycle service. `AgentHostDependencies` and
@@ -61,12 +66,17 @@ snapshot with more evidence. A 4xx status without a product reason is `unknown`;
 keeps the status. Final `ai.turn_state` failures retain `error.product_reason` from the product
 failure snapshot, `error.source.code` behind the protocol's `EXECUTION_FAILED` wrapper, and available
 source name/origin/status. Only the closed reason is copied, never the message or response body.
+`gen_ai.response.finish_reason` retains Pi's normalized outcome;
+`gen_ai.response.raw_finish_reason` on `pi.generate_content` retains a known provider enum such as
+`SAFETY` or `MALFORMED_FUNCTION_CALL`. The producer and archive exporter use the same closed
+allowlist. These diagnostic fields do not override the shared error classifier or Pi's automatic
+retry decision.
 Application operation failures unwrap `AgentProtocolError.view` before projecting safe error
 facts, so admission rejections retain their protocol code and retryability alongside the wrapper type.
 A request rejected before response headers is `no_response` and a body that fails afterwards is
 `stream_disconnected`; both fall back to network failures. More specific message evidence can
-identify a timeout, TLS failure, or interrupted stream. Adapters without a custom fetch (Google)
-do not receive these codes. Terminal model failures record Pi's retry classification of the
+identify a timeout, TLS failure, or interrupted stream. Gemini and host-authenticated Vertex use
+the same injected transport as the other supported adapters. Terminal model failures record Pi's retry classification of the
 error as `error.retryable`, qualified by `error.retry_scope: automatic`; whether a retry happened
 also depends on the retry budget and context
 overflow handling. Cancellation remains a cancelled outcome. Correlate existing retry attempt logs
@@ -74,6 +84,14 @@ with model requests and the final `ai.turn_state` to distinguish a failed attemp
 later succeeded. Retry backoff ending alone does not establish success.
 Turn errors use `error.retry_scope: user` for eligibility to retry from the UI. The two scopes need
 not agree and neither asserts that a retry actually occurred. Older records have no explicit scope.
+
+For a serialized model request, `gen_ai.request.model` takes the model ID from the payload when present.
+If that ID fails identifier validation, `gen_ai.request.model_omitted` records the omission.
+`gen_ai.request.message_roles` includes up to the first and last four roles, with unknown roles
+replaced by `other`. It contains no message content. Cherry Cloud model calls can also carry
+`cherry.gateway.request_id` from the final transport attempt's response. This 32-character hex ID
+joins the Cloud gateway's `request_id` in its model request records. The client's turn/request ID
+and the device signing nonce have different owners.
 
 Model requests retain the resolved model's context window, optional separate input limit and output
 limit under `gen_ai.model.*`. These are local configuration, not provider-confirmed limits.
@@ -111,6 +129,10 @@ Pi's existing event observer records fixed failure metadata for failed tasks, au
 attempts and interrupted tool executions. Recovery inspection records blocked tasks and their
 closed reason codes; the Harness report callback records extension failures that do not fail the
 calling operation. Failed asynchronous usage delivery is logged while its receipt remains pending.
+If a receipt's historical owner fails schema validation, delivery records
+`pi.usage_delivery / invalid_receipt`, keeps that receipt pending and continues with later receipts.
+A later pass retries the retained receipt; successful deliveries are still acknowledged once.
+Database and other non-validation failures continue to reject the delivery pass.
 Task ids/kinds and available Session/turn/request/message ids are included, never event messages
 or event payloads. Task failures use current turn identities only for generation and tool tasks;
 compaction and extension task failures retain Session/task identity without borrowing the active
@@ -130,7 +152,7 @@ finish reasons, and safe error facts. They never receive prompts, message text, 
 arguments/results, request/response bodies, headers, credentials, stacks, or device file paths.
 Error messages and causes are deliberately omitted; the error type, code, origin, retryability,
 HTTP status and closed failure reasons remain diagnosable. Known sensitive attribute keys are excluded,
-and identifiers are bounded. At most 24 accepted attributes are retained, plus an explicit
+and identifiers are bounded. At most 32 accepted attributes are retained, plus an explicit
 `trace.attributes_truncated` marker when more are dropped; rejected/undefined values do not consume
 the allowance. Attributes supplied when a span ends take precedence over earlier ones, so
 terminal error facts survive the limit. Free text, URLs and recognizable credential values are dropped. This is a metadata
@@ -138,7 +160,9 @@ policy, not arbitrary-content redaction.
 
 ## Stored format and limits
 
-Files live under `{Paths.document}/Runtime/trace/v1`. Each rolling `.jsonl` file contains
+Files live under the active data profile's `Runtime/trace/v1` directory: directly below
+`{Paths.document}` for local data, or `{Paths.document}/profiles/<id>` for enterprise data.
+Each rolling `.jsonl` file contains
 span snapshots conforming to `src/shared/data/types/trace.ts`. Started spans are written before
 completion so a later diagnostic package can identify unfinished work after a crash.
 
@@ -152,8 +176,11 @@ byte-for-byte Desktop schema.
 - At most 32 active traces and 256 spans per trace; root completion closes unfinished children.
 - At most 256 KiB buffered, 64 KiB per write batch, and 16 KiB per record. Oversized attributes are
   removed before the record is dropped. Capture never waits for filesystem I/O.
-- History retains at most 7 days, 20 MiB, and 512 files, whichever limit is reached first.
-  Cleanup runs off the first-paint path, after writes, and before diagnostic snapshots.
+- History across **all** data profiles shares a 7-day / 20 MiB / 512-file retention budget.
+  Cleanup runs off the first-paint path, after writes, and before diagnostic snapshots. It discovers
+  UUID profile directories from disk, so inactive or unregistered profiles are cleaned too. Only
+  known trace files and interrupted trace temporary files in the exact trace directories are touched;
+  the newest files across profiles take priority. Directory scans and metadata reads are asynchronous.
 - Flushes append to the current UTC day's file, rotating before 1 MiB. Starting/ending a request
   still triggers a flush, but no longer consumes a new file for every small batch. The existing
   512-file guard protects against legacy/exceptional file counts rather than limiting ordinary
@@ -181,10 +208,11 @@ try {
 ```
 
 This flushes queued records, serializes against retention, and copies retained batches into a
-private `{Paths.cache}/Diagnostics/trace-<id>` directory, using the same parent-directory casing as
+private `{Paths.cache}/Diagnostics/run-<runtime-id>/trace-<id>` directory, using the same parent-directory casing as
 upload archives. `files` includes `manifest.json` with the
 format version, capture policy, retention limits, file sizes, and collection-loss counters for the
 current service generation. Subsequent tracing and pruning cannot alter these copies.
-`metadata` also exposes retention and loss counters without parsing a file. The caller owns
+`metadata` also exposes retention and loss counters without parsing a file; `retention.scope` is
+`installation`, while the snapshot itself still contains only the active profile's traces. The caller owns
 archive/upload policy and must release the snapshot after consumption. Snapshot creation
 reports its own I/O failures to that caller; ordinary trace producers never receive those failures.

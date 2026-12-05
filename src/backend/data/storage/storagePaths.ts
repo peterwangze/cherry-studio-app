@@ -1,6 +1,7 @@
 import { Directory, File, Paths } from 'expo-file-system';
 
 import { BackupError, type RestoreOutcome } from '@/shared/contracts/backup';
+import { getActiveProfile } from '@/shared/data/activeProfile';
 
 import { getBackupStorage } from '../../../../modules/backup-storage';
 import {
@@ -11,6 +12,20 @@ import {
 } from './storageControl';
 
 let boot: ReturnType<typeof selectBootStorage> | undefined;
+let cleanedProcessId: string | undefined;
+
+/** The active profile's root. The local profile keeps the original Documents layout. */
+export function profileRoot(): Directory {
+  const { id } = getActiveProfile();
+  return id === 'local' ? Paths.document : new Directory(Paths.document, 'profiles', id);
+}
+
+function legacyDatabaseDirectory(): string {
+  // Keep the local SQLite directory as the file URI that FileSystem requires.
+  return getActiveProfile().id === 'local'
+    ? new Directory(Paths.document, 'SQLite').uri
+    : new Directory(profileRoot(), 'database').uri;
+}
 
 export function backupStorageNative() {
   const native = getBackupStorage();
@@ -20,7 +35,7 @@ export function backupStorageNative() {
 
 function writeControl(control: StorageControl): void {
   backupStorageNative().writeControl(
-    Paths.document.uri,
+    profileRoot().uri,
     JSON.stringify(StorageControlSchema.parse(control)),
   );
 }
@@ -30,8 +45,8 @@ export function getStorageBoot() {
   const native = getBackupStorage();
   if (!native) {
     if (
-      new Directory(Paths.document, 'storage-control').exists ||
-      new Directory(Paths.document, 'stores').exists
+      new Directory(profileRoot(), 'storage-control').exists ||
+      new Directory(profileRoot(), 'stores').exists
     ) {
       throw new BackupError('unavailable');
     }
@@ -44,8 +59,8 @@ export function getStorageBoot() {
     };
     return boot;
   }
-  const raw = native.readControl(Paths.document.uri);
-  if (raw === null && new Directory(Paths.document, 'stores').exists) {
+  const raw = native.readControl(profileRoot().uri);
+  if (raw === null && new Directory(profileRoot(), 'stores').exists) {
     throw new BackupError(
       'storage',
       'Storage control is missing; refusing to open an empty database.',
@@ -62,13 +77,12 @@ export function getStorageBoot() {
 
 export function storageDirectory(id = getStorageBoot().storageId): Directory {
   StorageIdSchema.parse(id);
-  return id === 'legacy' ? Paths.document : new Directory(Paths.document, 'stores', id);
+  return id === 'legacy' ? profileRoot() : new Directory(profileRoot(), 'stores', id);
 }
 
 export function databaseDirectory(id = getStorageBoot().storageId): string {
-  // expo-sqlite's default directory, as the file URI that FileSystem requires.
   return id === 'legacy'
-    ? new Directory(Paths.document, 'SQLite').uri
+    ? legacyDatabaseDirectory()
     : new Directory(storageDirectory(id), 'database').uri;
 }
 
@@ -147,25 +161,27 @@ export function cleanupStorageAfterBoot(): void {
     state.restoring ||
     state.restartRequired ||
     state.control.pending ||
+    cleanedProcessId === processId ||
     state.control.cleanupProcessId === processId
   )
     return;
-  const control = { ...state.control, cleanupProcessId: processId };
-  writeControl(control);
-  boot = { ...state, control };
-  const stores = new Directory(Paths.document, 'stores');
+  cleanedProcessId = processId;
+  let didDelete = false;
+  const stores = new Directory(profileRoot(), 'stores');
   if (stores.exists) {
     for (const entry of stores.list()) {
       if (
         entry instanceof Directory &&
         StorageIdSchema.safeParse(entry.name).success &&
-        entry.name !== control.current
-      )
+        entry.name !== state.control.current
+      ) {
         entry.delete();
+        didDelete = true;
+      }
     }
   }
-  if (control.current !== 'legacy') {
-    // Never delete Documents or the shared SQLite directory themselves.
+  if (state.control.current !== 'legacy') {
+    // Never delete Documents, a profile root or the shared SQLite directory themselves.
     for (const name of [
       'cherry.db',
       'cherry.db-wal',
@@ -175,7 +191,10 @@ export function cleanupStorageAfterBoot(): void {
       'pi-agent.db-shm',
     ]) {
       const file = new File(databaseDirectory('legacy'), name);
-      if (file.exists) file.delete();
+      if (file.exists) {
+        file.delete();
+        didDelete = true;
+      }
     }
     for (const parts of [
       ['Data', 'Files'],
@@ -183,19 +202,35 @@ export function cleanupStorageAfterBoot(): void {
       ['user-avatar'],
       ['agent-avatars'],
       ['provider-avatars'],
+      ['ssh'],
     ]) {
-      const directory = new Directory(Paths.document, ...parts);
-      if (directory.exists) directory.delete();
+      const directory = new Directory(profileRoot(), ...parts);
+      if (directory.exists) {
+        directory.delete();
+        didDelete = true;
+      }
     }
   }
   const cache = new Directory(Paths.cache, 'backups');
   if (cache.exists) {
     for (const entry of cache.list()) {
-      if (entry instanceof Directory && entry.name !== processId) entry.delete();
+      if (entry instanceof Directory && entry.name !== processId) {
+        entry.delete();
+        didDelete = true;
+      }
     }
   }
   for (const entry of Paths.cache.list()) {
-    if (entry instanceof Directory && entry.name.startsWith('backup-schema-')) entry.delete();
+    if (entry instanceof Directory && entry.name.startsWith('backup-schema-')) {
+      entry.delete();
+      didDelete = true;
+    }
+  }
+  // Only persist the cleanup marker when stale files were removed; clean boots avoid 3x sync fsync.
+  if (didDelete) {
+    const control = { ...state.control, cleanupProcessId: processId };
+    writeControl(control);
+    boot = { ...state, control };
   }
 }
 

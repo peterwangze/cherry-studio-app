@@ -1,3 +1,4 @@
+import { installDiagnosticContextReader } from '@/backend/utils/diagnosticContext';
 import { sanitizeTraceAttributes, traceErrorAttributes } from '@/backend/utils/diagnosticTrace';
 import { AgentProtocolError } from '@/shared/contracts/agent';
 import { TraceSpanRecordSchema, type TraceSpanRecord } from '@/shared/data/types/trace';
@@ -33,6 +34,26 @@ function capture(traceId = 'a'.repeat(32)) {
 }
 
 describe('TraceSession', () => {
+  afterEach(() => installDiagnosticContextReader(() => ({})));
+
+  it('retains the initiating account on child spans and terminal revisions after account switching', () => {
+    let subject = 'user-a';
+    installDiagnosticContextReader(() => ({ accountSubjectId: subject, jsVersion: '0.5.1' }));
+    const first = capture();
+    subject = 'user-b';
+    first.root.startSpan('mcp.call_tool')?.end('ok');
+    first.root.end('ok');
+    const second = capture('b'.repeat(32));
+    second.root.end('ok');
+    expect(first.records).toHaveLength(4);
+    expect(first.records.every((record) => record.environment?.accountSubjectId === 'user-a')).toBe(
+      true,
+    );
+    expect(
+      second.records.every((record) => record.environment?.accountSubjectId === 'user-b'),
+    ).toBe(true);
+  });
+
   it('serializes correlated start/end revisions and measures elapsed time across clock changes', () => {
     const { root, records, advance } = capture();
     const child = root.startSpan('pi.generate_content');
@@ -137,17 +158,17 @@ describe('TraceSession', () => {
 
   it('counts only retained attributes toward the limit and makes truncation visible', () => {
     const omitted = Object.fromEntries(
-      Array.from({ length: 24 }, (_, index) => [`prompt${index}`, 'private']),
+      Array.from({ length: 32 }, (_, index) => [`prompt${index}`, 'private']),
     );
     expect(sanitizeTraceAttributes({ ...omitted, 'http.status_code': 400 })).toEqual({
       'http.status_code': 400,
     });
     const attributes = Object.fromEntries(
-      Array.from({ length: 25 }, (_, index) => [`fact${index}`, index]),
+      Array.from({ length: 33 }, (_, index) => [`fact${index}`, index]),
     );
     const safe = sanitizeTraceAttributes(attributes);
-    expect(safe).toHaveProperty('fact23', 23);
-    expect(safe).not.toHaveProperty('fact24');
+    expect(safe).toHaveProperty('fact31', 31);
+    expect(safe).not.toHaveProperty('fact32');
     expect(safe['trace.attributes_truncated']).toBe(true);
     expect(sanitizeTraceAttributes(safe)).toEqual(safe);
   });
@@ -155,7 +176,7 @@ describe('TraceSession', () => {
   it('keeps terminal facts when request facts already fill the attribute limit', () => {
     const { root, records } = capture();
     root.setAttributes(
-      Object.fromEntries(Array.from({ length: 30 }, (_, index) => [`fact${index}`, index])),
+      Object.fromEntries(Array.from({ length: 35 }, (_, index) => [`fact${index}`, index])),
     );
     root.end('error', { 'error.category': 'network', 'error.retry_scope': 'automatic' });
     const attributes = records.at(-1)?.attributes;

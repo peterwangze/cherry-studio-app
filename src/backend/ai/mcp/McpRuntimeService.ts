@@ -4,7 +4,6 @@ import { AppState } from 'react-native';
 import * as z from 'zod';
 
 import type { RuntimeJsonValue, RuntimeTool, RuntimeToolRef } from '@/backend/ai/agent';
-import { raceAbort } from '@/backend/ai/agent/runtime/raceAbort';
 import {
   AppStatePolicy,
   BaseService,
@@ -15,6 +14,7 @@ import {
 } from '@/backend/core/lifecycle';
 import { storageMutationGate } from '@/backend/core/storage/StorageMutationGate';
 import { agentToolBindingService } from '@/backend/data/services/AgentToolBindingService';
+import { denyUnless } from '@/backend/data/services/managedResources';
 import { mcpServerService } from '@/backend/data/services/McpServerService';
 import {
   createBuiltInMcpClient,
@@ -24,6 +24,7 @@ import {
   type PluginToolCatalog,
 } from '@/backend/services/builtInMcp';
 import { McpOAuthRuntime } from '@/backend/services/mcp';
+import { raceAbort } from '@/backend/utils/raceAbort';
 import type {
   McpConnectionConfig,
   McpModule,
@@ -33,6 +34,7 @@ import type {
 } from '@/shared/contracts';
 import {
   McpAuthorizationError,
+  McpLegacyFallbackError,
   type McpOAuthStartInput,
   type McpContentPreview,
   type McpPromptEntry,
@@ -47,6 +49,7 @@ import { McpResultSourceSchema, type McpResourceReference } from '@/shared/contr
 import type { McpElicitationResponse } from '@/shared/contracts/mcpInteraction';
 import { PluginError } from '@/shared/contracts/plugins';
 import { loggerService } from '@/shared/core/logger/LoggerService';
+import { managedResourcePolicy } from '@/shared/data/managedPolicy';
 import type { McpServer } from '@/shared/data/types/mcpServer';
 import type { PluginId } from '@/shared/data/types/plugin';
 import { enablesMcpServer } from '@/shared/utils/agentMcpBinding';
@@ -90,9 +93,8 @@ const logger = loggerService.withContext('McpRuntimeService');
  * pin a client slot indefinitely. */
 const TOOLS_FETCH_TIMEOUT_MS = 15 * 1000;
 
-/** A failed discovery is not retried on the send path until this much time
- * has passed; doubled per consecutive failure so a dead server costs one
- * timeout, then nothing, while the settings screens can still probe it. */
+/** Automatic discovery waits this long after a failure, doubling the delay
+ * per consecutive failure. An explicit retry can bypass the wait. */
 const DISCOVERY_BACKOFF_MS = 30 * 1000;
 const DISCOVERY_BACKOFF_MAX_MS = 5 * 60 * 1000;
 
@@ -127,7 +129,14 @@ type ServerToolCatalog = {
   tools: ListToolsResult['tools'];
 };
 
+type DiscoveryAttempt =
+  | { tools: ListToolsResult['tools'] }
+  | { error: unknown; client?: McpRuntimeClient };
+
+type ToolDiscoveryOptions = { signal?: AbortSignal; resetOnTimeout?: boolean };
+
 type ServerRuntimeState = {
+  shouldUseLegacyProtocol: boolean;
   /** Tool calls in flight on the pooled client; a server question pauses all of them. */
   calls: Set<McpInvocationProgress>;
   /** Server questions awaiting the user, withdrawn once no call remains to receive the answer. */
@@ -150,8 +159,13 @@ type ServerRuntimeState = {
   connectionConfig: McpRuntimeConnectionConfig;
   connectionKey?: Promise<string>;
   /** Setup shared by every caller; cancelled only once no caller still waits for it. */
-  connection?: { client: Promise<McpRuntimeClient>; cancel: AbortController; waiters: number };
-  discoveryFailure?: { attempts: number; nextAttemptAt: number };
+  connection?: {
+    client: Promise<McpRuntimeClient>;
+    cancel: AbortController;
+    hasRecordedDiscoveryFailure?: boolean;
+    waiters: number;
+  };
+  discoveryFailure?: { attempts: number; nextAttemptAt: number; error?: unknown };
   prompts?: McpPromptEntry[];
   generation: number;
   refresh?: Promise<void>;
@@ -164,6 +178,17 @@ class McpTimeoutError extends Error {}
 
 /** Runtime work superseded by invalidation; it must not count as a server failure. */
 class McpEvictedError extends Error {}
+
+function isNonReconnectableDiscoveryError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    error instanceof McpEvictedError ||
+    error instanceof McpRuntimeToolError ||
+    error instanceof McpAuthorizationError ||
+    error instanceof McpTimeoutError ||
+    error instanceof McpLegacyFallbackError ||
+    signal?.aborted === true
+  );
+}
 
 function unavailableToolError(): McpRuntimeToolError {
   return new McpRuntimeToolError(
@@ -224,7 +249,10 @@ function createMcpClient(
   pluginAuthorizations: PluginAuthorizationManager,
   foreground: boolean,
   authorization: McpOAuthRuntime,
-  pooled?: Pick<Parameters<typeof createRemoteMcpClient>[0], 'elicit' | 'onCatalogChanged'>,
+  pooled?: Pick<
+    Parameters<typeof createRemoteMcpClient>[0],
+    'elicit' | 'onCatalogChanged' | 'shouldUseLegacyProtocol' | 'onLegacyPreferenceChanged'
+  >,
 ): Promise<McpRuntimeClient> {
   if (config.origin === 'builtin') {
     return createBuiltInMcpClient(
@@ -301,6 +329,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     const previous = input.serverId ? await mcpServerService.getById(input.serverId) : undefined;
     this.lifetime.signal.throwIfAborted();
     if (previous?.origin === 'builtin') throw new McpAuthorizationError('configuration');
+    denyUnless(managedResourcePolicy(previous).canEdit('oauth'), 'mcp.beginOAuth');
     return this.oauth.begin(input, previous);
   }
 
@@ -417,7 +446,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     this.elicitations.respond(id, response);
   }
 
-  protected onInit(): void {
+  protected override onInit(): void {
     this.registerAppStateListener((status) => {
       this.foreground = status === 'active';
       if (!this.foreground) void this.apps.stop();
@@ -444,21 +473,41 @@ export class McpRuntimeService extends BaseService implements McpModule {
       .catch(() => undefined);
   }
 
-  /** Runtime metadata for the settings list, initializing any runnable server not yet observed. */
+  /** Read settings metadata, probing servers that need discovery outside the backoff window. */
   async getRuntimeSummaries(
     servers: readonly McpServer[],
+    options?: { force?: boolean },
   ): Promise<Record<string, McpServerRuntimeSummary>> {
     await Promise.allSettled(
-      servers.flatMap((server) => {
+      servers.flatMap<Promise<unknown>>((server) => {
         if (!server.isEnabled || !isRunnableMcpServer(server)) {
           return [];
         }
         const state = this.getRuntimeState(server);
-        return state.client ? [] : [this.fetchTools(server, state)];
+        if (!options?.force) {
+          if (state.refresh) return [state.refresh];
+          if (
+            this.isDiscoveryBackedOff(state) ||
+            (state.client && !state.discoveryFailure) ||
+            state.calls.size > 0
+          ) {
+            return [];
+          }
+        }
+        return [this.fetchTools(server, state, { resetOnTimeout: false })];
       }),
     );
 
     return Object.fromEntries(servers.map((server) => [server.id, this.getRuntimeSummary(server)]));
+  }
+
+  /** Diagnostic reads never create clients or trigger discovery. */
+  getCachedConnectionStates(
+    servers: readonly McpServer[],
+  ): Record<string, McpServerRuntimeSummary['state']> {
+    return Object.fromEntries(
+      servers.map((server) => [server.id, this.getRuntimeSummary(server).state]),
+    );
   }
 
   readonly subscribePromptCatalogs = (listener: () => void): (() => void) => {
@@ -593,13 +642,20 @@ export class McpRuntimeService extends BaseService implements McpModule {
   }
 
   /** Tool list for the server edit screen. */
-  async listTools(serverId: string): Promise<McpToolSummary[]> {
+  async listTools(serverId: string, options?: { force?: boolean }): Promise<McpToolSummary[]> {
     const server = await mcpServerService.getById(serverId);
     if (!isRunnableMcpServer(server)) {
       throw new Error(`MCP server ${server.name} has no valid HTTP URL`);
     }
 
-    const rawTools = await this.fetchTools(server, this.getRuntimeState(server));
+    const state = this.getRuntimeState(server);
+    if (!options?.force && this.isDiscoveryBackedOff(state)) {
+      throw (
+        state.discoveryFailure?.error ?? new Error(state.runtimeError ?? 'MCP connection failed.')
+      );
+    }
+
+    const rawTools = await this.fetchTools(server, state);
     return rawTools.map((tool) => ({
       description: tool.description,
       name: tool.name,
@@ -615,6 +671,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     serverId: string,
     onUnavailable?: (warning: string) => void,
     signal?: AbortSignal,
+    onDiscoveryIncomplete?: () => void,
   ): Promise<McpExecutableToolDescriptor[]> {
     const server = await mcpServerService.getById(serverId);
     const sourceName =
@@ -636,6 +693,9 @@ export class McpRuntimeService extends BaseService implements McpModule {
       onUnavailable?.(
         `${sourceName}: tool discovery failed (${reason}). Check authorization and the service connection.`,
       );
+      if (!(error instanceof McpRuntimeToolError && !error.retryable)) {
+        onDiscoveryIncomplete?.();
+      }
       if (error instanceof McpRuntimeToolError) {
         throw error;
       }
@@ -646,12 +706,16 @@ export class McpRuntimeService extends BaseService implements McpModule {
       );
     }
     if (!this.isCurrentState(state)) {
+      onDiscoveryIncomplete?.();
       throw unavailableToolError();
     }
     const definitions = catalog.tools;
-    const connectionKey =
-      server.origin === 'builtin' ? undefined : await this.getConnectionKey(state);
+    const bindingKey = await this.getConnectionKey(state);
+    const connectionKey = server.origin === 'builtin' ? undefined : bindingKey;
     const disabledTools = new Set(server.disabledTools);
+    if (catalog.discoveryWarnings.length > 0) {
+      onDiscoveryIncomplete?.();
+    }
     for (const warning of catalog.discoveryWarnings) onUnavailable?.(warning);
     if (definitions.length === 0)
       onUnavailable?.(`${sourceName}: the service returned no available tools.`);
@@ -671,6 +735,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
         const readOnly = tool.annotations?.readOnlyHint === true;
         return [
           {
+            executionSettingsKey: bindingKey,
             ...(connectionKey ? { connectionKey } : {}),
             ...(resourceUri && connectionKey
               ? { app: { serverId: server.id, toolName: tool.name, resourceUri, connectionKey } }
@@ -724,7 +789,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
    * Drop every server's runtime. Without it the pooled clients stay open
    * against a service nothing will read again.
    */
-  protected async onStop(): Promise<void> {
+  protected override async onStop(): Promise<void> {
     this.lifetime.abort();
     this.promptCatalogListeners.clear();
     await this.apps.stop();
@@ -817,15 +882,14 @@ export class McpRuntimeService extends BaseService implements McpModule {
       }
       return state.catalog;
     }
-    const failure = state.discoveryFailure;
-    if (failure && Date.now() < failure.nextAttemptAt) {
+    if (this.isDiscoveryBackedOff(state)) {
       throw new McpRuntimeToolError(
         'mcp_tool_unavailable',
         'The MCP tool catalog is unavailable.',
         true,
       );
     }
-    const tools = await this.fetchTools(server, state, signal);
+    const tools = await this.fetchTools(server, state, { signal });
     return state.catalog ?? { discoveryWarnings: [], expiresAt: 0, source: 'live', tools };
   }
 
@@ -861,9 +925,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
   }
 
   private refreshInBackground(server: McpServer, state: ServerRuntimeState): void {
-    if (!this.foreground) return;
-    const failure = state.discoveryFailure;
-    if (state.refresh || (failure && Date.now() < failure.nextAttemptAt)) return;
+    if (!this.foreground || state.refresh || this.isDiscoveryBackedOff(state)) return;
     state.refresh = this.fetchTools(server, state)
       .then(() => undefined)
       .catch(() => undefined)
@@ -899,6 +961,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     }
 
     const state: ServerRuntimeState = {
+      shouldUseLegacyProtocol: false,
       calls: new Set(),
       questions: new Set(),
       abort: new AbortController(),
@@ -948,7 +1011,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     state.runtimeError =
       error instanceof McpTimeoutError
         ? 'MCP request timed out.'
-        : error instanceof McpRuntimeToolError
+        : error instanceof McpRuntimeToolError || error instanceof McpLegacyFallbackError
           ? error.message
           : 'MCP connection failed.';
   }
@@ -957,6 +1020,7 @@ export class McpRuntimeService extends BaseService implements McpModule {
     server: McpServer,
     state: ServerRuntimeState,
     signal: AbortSignal,
+    options?: { recordDiscoveryFailure: boolean },
   ): Promise<McpRuntimeClient> {
     if (!this.isCurrentState(state)) {
       throw new McpEvictedError(`MCP server ${server.name} was invalidated`);
@@ -966,9 +1030,9 @@ export class McpRuntimeService extends BaseService implements McpModule {
       return state.client;
     }
 
+    const generation = state.generation;
     let connection = state.connection;
     if (!connection) {
-      const generation = state.generation;
       const cancel = new AbortController();
       const setupSignal = AbortSignal.any([state.abort.signal, cancel.signal]);
       const trace = this.traces?.startTrace('mcp.connect', undefined, {
@@ -985,6 +1049,11 @@ export class McpRuntimeService extends BaseService implements McpModule {
         {
           elicit: (params, requestSignal) =>
             this.askForServer(server, state, params, requestSignal),
+          shouldUseLegacyProtocol: state.shouldUseLegacyProtocol,
+          onLegacyPreferenceChanged: (shouldUseLegacyProtocol) => {
+            if (this.isCurrentState(state, generation) && !setupSignal.aborted)
+              state.shouldUseLegacyProtocol = shouldUseLegacyProtocol;
+          },
           onCatalogChanged: () => {
             if (this.isCurrentState(state, generation)) this.refreshChangedCatalog(state);
           },
@@ -1018,6 +1087,20 @@ export class McpRuntimeService extends BaseService implements McpModule {
     connection.waiters += 1;
     try {
       return await raceAbort(connection.client, signal);
+    } catch (error) {
+      if (
+        options?.recordDiscoveryFailure &&
+        !connection.hasRecordedDiscoveryFailure &&
+        this.isCurrentState(state, generation) &&
+        state.calls.size === 0 &&
+        !(error instanceof McpEvictedError) &&
+        !(error instanceof McpTimeoutError) &&
+        !signal.aborted
+      ) {
+        connection.hasRecordedDiscoveryFailure = true;
+        this.recordDiscoveryFailure(state, error);
+      }
+      throw error;
     } finally {
       connection.waiters -= 1;
       if (connection.waiters === 0 && state.connection === connection) {
@@ -1265,47 +1348,56 @@ export class McpRuntimeService extends BaseService implements McpModule {
   }
 
   /**
-   * Live discovery. A fast transport failure reconnects once, since the pooled
-   * client may be stale (backgrounded socket, expired session); a timeout or a
-   * cancelled caller never does.
+   * Live discovery can reconnect once after a listing failure on an idle client.
+   * Summary probes leave the pooled connection in place.
    */
   private async fetchTools(
     server: McpServer,
     state: ServerRuntimeState,
-    signal?: AbortSignal,
+    options: ToolDiscoveryOptions = {},
   ): Promise<ListToolsResult['tools']> {
-    try {
-      return await this.fetchRawTools(server, state, signal);
-    } catch (error) {
-      if (
-        error instanceof McpEvictedError ||
-        error instanceof McpRuntimeToolError ||
-        error instanceof McpAuthorizationError ||
-        error instanceof McpTimeoutError ||
-        signal?.aborted
-      ) {
-        if (error instanceof McpAuthorizationError) this.recordDiscoveryFailure(state, error);
-        throw error;
-      }
+    const { signal, resetOnTimeout } = options;
+    let generation = state.generation;
+    let attempt = await this.fetchRawTools(server, state, options);
+    const shouldReconnect =
+      'error' in attempt &&
+      attempt.client !== undefined &&
+      attempt.client === state.client &&
+      resetOnTimeout !== false &&
+      state.calls.size === 0 &&
+      this.isCurrentState(state, generation) &&
+      !isNonReconnectableDiscoveryError(attempt.error, signal);
+
+    if (shouldReconnect) {
       logger.warn('MCP tools() failed, reconnecting once', { serverId: server.id });
       this.resetConnection(state);
-      try {
-        return await this.fetchRawTools(server, state, signal);
-      } catch (retryError) {
-        if (!(retryError instanceof McpEvictedError) && !signal?.aborted) {
-          this.resetConnection(state);
-          this.recordDiscoveryFailure(state, retryError);
-        }
-        throw retryError;
-      }
+      generation = state.generation;
+      attempt = await this.fetchRawTools(server, state, options);
     }
+
+    if ('tools' in attempt) return attempt.tools;
+
+    const { client, error } = attempt;
+    if (
+      client &&
+      client === state.client &&
+      state.calls.size === 0 &&
+      this.isCurrentState(state, generation) &&
+      !(error instanceof McpEvictedError) &&
+      !(error instanceof McpTimeoutError) &&
+      !signal?.aborted
+    ) {
+      this.recordDiscoveryFailure(state, error);
+      if (shouldReconnect) this.resetConnection(state);
+    }
+    throw error;
   }
 
   private async fetchRawTools(
     server: McpServer,
     state: ServerRuntimeState,
-    signal?: AbortSignal,
-  ): Promise<ListToolsResult['tools']> {
+    { signal, resetOnTimeout }: ToolDiscoveryOptions,
+  ): Promise<DiscoveryAttempt> {
     const generation = state.generation;
     // One bound covers connect + full pagination, matching the old wall-clock
     // ceiling. Eviction and the caller's cancellation ride the same signal.
@@ -1314,32 +1406,42 @@ export class McpRuntimeService extends BaseService implements McpModule {
       state.abort.signal,
       ...(signal ? [signal] : []),
     );
+    let client: McpRuntimeClient | undefined;
     try {
-      const client = await this.getClient(server, state, bound.signal);
-      return await this.listAndRecord(server, state, client, bound.signal, bound.didTimeout);
+      client = await this.getClient(server, state, bound.signal, { recordDiscoveryFailure: true });
+      const tools = await this.listAndRecord(server, state, client, bound.signal, bound.didTimeout);
+      return { tools };
     } catch (error) {
       if (error instanceof McpEvictedError) {
-        throw error;
+        return { error };
       }
       if (!this.isCurrentState(state, generation)) {
-        throw new McpEvictedError(`MCP server ${server.name} was invalidated while listing tools`);
+        return {
+          error: new McpEvictedError(
+            `MCP server ${server.name} was invalidated while listing tools`,
+          ),
+        };
       }
       if (signal?.aborted) {
-        throw new McpRuntimeToolError(
-          'mcp_tool_cancelled',
-          'MCP tool discovery was cancelled.',
-          false,
-        );
+        return {
+          error: new McpRuntimeToolError(
+            'mcp_tool_cancelled',
+            'MCP tool discovery was cancelled.',
+            false,
+          ),
+        };
       }
       if (bound.didTimeout()) {
-        this.resetConnection(state);
         const timeout = new McpTimeoutError(
           `MCP server ${server.name} timed out after ${TOOLS_FETCH_TIMEOUT_MS}ms`,
         );
-        this.recordDiscoveryFailure(state, timeout);
-        throw timeout;
+        if (state.calls.size === 0) {
+          if (resetOnTimeout !== false) this.resetConnection(state);
+          this.recordDiscoveryFailure(state, timeout);
+        }
+        return { error: timeout };
       }
-      throw error;
+      return { error, client };
     } finally {
       bound.done();
     }
@@ -1454,11 +1556,17 @@ export class McpRuntimeService extends BaseService implements McpModule {
     for (const listener of this.promptCatalogListeners) listener();
   }
 
+  private isDiscoveryBackedOff(state: ServerRuntimeState): boolean {
+    return (
+      state.discoveryFailure !== undefined && Date.now() < state.discoveryFailure.nextAttemptAt
+    );
+  }
+
   private recordDiscoveryFailure(state: ServerRuntimeState, error?: unknown): void {
     if (error !== undefined) this.recordRuntimeError(state, error);
     const attempts = (state.discoveryFailure?.attempts ?? 0) + 1;
     const delay = Math.min(DISCOVERY_BACKOFF_MS * 2 ** (attempts - 1), DISCOVERY_BACKOFF_MAX_MS);
-    state.discoveryFailure = { attempts, nextAttemptAt: Date.now() + delay };
+    state.discoveryFailure = { attempts, nextAttemptAt: Date.now() + delay, error };
   }
 }
 

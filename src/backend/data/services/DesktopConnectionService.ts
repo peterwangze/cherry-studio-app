@@ -3,6 +3,8 @@ import {
   configuredEndpointsSchema,
   directEndpointSchema,
   directEndpointUrl,
+  relayEndpointSchema,
+  type RelayEndpoint,
   type DirectEndpoint,
 } from '@cherrystudio/remote-protocol';
 import { loggerService } from '@logger';
@@ -34,6 +36,8 @@ import {
   type DesktopProviderSnapshot,
   type DesktopProvidersSnapshot,
   parseSupportedAuthConfig,
+  UpdateDesktopConnectionSchema,
+  type UpdateDesktopConnectionDto,
 } from '@/shared/data/api/schemas/desktopConnections';
 import type { DesktopConnection } from '@/shared/data/types/desktopConnection';
 import { createUniqueModelId, ENDPOINT_TYPE, type EndpointType } from '@/shared/data/types/model';
@@ -41,6 +45,7 @@ import type { EndpointConfig, EndpointConfigs } from '@/shared/data/types/provid
 import { resolveAuthOptional } from '@/shared/utils/providerAuth';
 import { isChatEndpointType } from '@/shared/utils/providerEndpoints';
 
+import { desktopConnectionName } from './desktopConnectionName';
 import { buildModelInsertValues, type CreateModelInput } from './ModelService';
 import {
   assertCustomProviderEndpointConfiguration,
@@ -56,22 +61,16 @@ function desktopError(reason: string, message: string): DataApiError {
   return new DataApiError(ErrorCode.INVALID_OPERATION, message, { reason });
 }
 
-/**
- * Desktops pair under their network hostname, so `jds-MacBook-Pro.local` keeps only its host label.
- * Anything that is not a dotted hostname, such as a spaced display name, is shown unchanged.
- */
-function displayName(name: string): string {
-  const match = /^([a-z0-9-]*[a-z][a-z0-9-]*)(\.[a-z0-9-]+)+$/i.exec(name);
-  return match ? match[1] : name;
-}
-
 function rowToConnection(row: DesktopConnectionRow): DesktopConnection {
+  const defaultName = desktopConnectionName({ alias: null, name: row.name });
   return {
+    alias: row.alias,
     configuredEndpoints: row.configuredEndpoints,
     capabilities: row.grants.map((grant) => grant.domain),
+    defaultName,
     id: row.id,
     lastFetchedAt: row.lastFetchedAt,
-    name: displayName(row.name),
+    name: row.alias ?? defaultName,
     status: row.status,
   };
 }
@@ -361,13 +360,26 @@ export class DesktopConnectionService {
   }
 
   async savePair(
-    input: Pick<DesktopConnectionRow, 'id' | 'desktopIdentity' | 'deviceId' | 'grants' | 'name'>,
+    input: Pick<DesktopConnectionRow, 'id' | 'desktopIdentity' | 'deviceId' | 'grants' | 'name'> & {
+      relay?: RelayEndpoint | null;
+    },
     replace: boolean,
     signal: AbortSignal,
   ): Promise<DesktopConnection> {
     const connection = await this.dbService.withWriteTx(async (tx) => {
       signal.throwIfAborted();
-      const values = { ...input, learnedEndpoints: [], status: 'paired' as const };
+      const { id, name, deviceId, desktopIdentity, grants } = input;
+      // Re-pairing refreshes desktop-owned fields while retaining the local alias.
+      const values = {
+        id,
+        name,
+        deviceId,
+        desktopIdentity,
+        grants,
+        relay: input.relay == null ? null : relayEndpointSchema.parse(input.relay),
+        learnedEndpoints: [],
+        status: 'paired' as const,
+      };
       const [row] = await (replace
         ? tx
             .update(desktopConnectionTable)
@@ -383,12 +395,12 @@ export class DesktopConnectionService {
     return connection;
   }
 
-  async updateEndpoints(id: string, input: DirectEndpoint[]): Promise<DesktopConnection> {
-    const configuredEndpoints = configuredEndpointsSchema.parse(input);
+  async update(id: string, input: UpdateDesktopConnectionDto): Promise<DesktopConnection> {
+    const values = UpdateDesktopConnectionSchema.parse(input);
     const connection = await this.dbService.withWriteTx(async (tx) => {
       const [row] = await tx
         .update(desktopConnectionTable)
-        .set({ configuredEndpoints })
+        .set(values)
         .where(eq(desktopConnectionTable.id, id))
         .returning();
       if (!row) throw DataApiErrorFactory.notFound('DesktopConnection', id);
@@ -403,7 +415,9 @@ export class DesktopConnectionService {
     input: DirectEndpoint[],
     expected: Pick<DesktopConnectionRow, 'deviceId' | 'desktopIdentity' | 'grants'>,
     signal: AbortSignal,
+    relay?: RelayEndpoint | null,
   ): Promise<DirectEndpoint[]> {
+    const parsedRelay = relay == null ? relay : relayEndpointSchema.parse(relay);
     const learnedEndpoints = [
       ...new Map(
         input.slice(0, 32).map((value) => {
@@ -429,11 +443,13 @@ export class DesktopConnectionService {
         JSON.stringify(row.grants) !== JSON.stringify(expected.grants)
       )
         throw desktopError('auth-revoked', 'Pairing changed while syncing addresses');
-      const changed = JSON.stringify(row.learnedEndpoints) !== JSON.stringify(learnedEndpoints);
+      const changed =
+        JSON.stringify(row.learnedEndpoints) !== JSON.stringify(learnedEndpoints) ||
+        (parsedRelay !== undefined && JSON.stringify(row.relay) !== JSON.stringify(parsedRelay));
       if (changed)
         await tx
           .update(desktopConnectionTable)
-          .set({ learnedEndpoints })
+          .set({ learnedEndpoints, ...(parsedRelay !== undefined ? { relay: parsedRelay } : {}) })
           .where(eq(desktopConnectionTable.id, id));
       signal.throwIfAborted();
       return changed;
@@ -498,10 +514,12 @@ export class DesktopConnectionService {
 
   async updateStatus(
     id: string,
-    values: Partial<Pick<DesktopConnectionRow, 'status' | 'grants' | 'lastFetchedAt'>>,
+    values: Partial<Pick<DesktopConnectionRow, 'status' | 'grants' | 'lastFetchedAt' | 'relay'>>,
     signal: AbortSignal,
     expected?: Pick<DesktopConnectionRow, 'deviceId' | 'desktopIdentity' | 'grants'>,
   ): Promise<void> {
+    if (values.relay != null)
+      values = { ...values, relay: relayEndpointSchema.parse(values.relay) };
     await this.dbService.withWriteTx(async (tx) => {
       signal.throwIfAborted();
       const [row] = await tx

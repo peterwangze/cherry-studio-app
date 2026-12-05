@@ -20,8 +20,11 @@ export type { CatalogManifest };
 export type ModelsBundle = ReturnType<typeof ModelListSchema.parse>;
 export type ProviderModelsBundle = ReturnType<typeof ProviderModelListSchema.parse>;
 
-/** Schema lane shared with the desktop-published remote registry. */
-export const REGISTRY_SCHEMA_VERSION = 3;
+/** Includes GPT Image complexity and animated GIF generation. */
+export const REGISTRY_SCHEMA_VERSION = 4;
+
+/** Bump when the parsed snapshot structure or projection changes. */
+export const PARSED_REGISTRY_CACHE_VERSION = 2;
 
 /**
  * Desktop registry semantic baseline supported by Mobile's consumed fields.
@@ -31,7 +34,7 @@ export const REGISTRY_SCHEMA_VERSION = 3;
  * Desktop registry behavior implemented here. Older cached schemas remain
  * readable while the updater migrates them to the current download lane.
  */
-export const REGISTRY_DESKTOP_COMPATIBILITY_VERSION = '2.1.4';
+export const REGISTRY_DESKTOP_COMPATIBILITY_VERSION = '2.1.11';
 
 /** Unsigned remote data may describe models, never provider routing or credentials. */
 export const REMOTE_REGISTRY_FILES = ['models.json', 'provider-models.json'] as const;
@@ -75,14 +78,46 @@ export function isCatalogManifestCompatible(
     return false;
   }
 
-  // New runtimes still read older snapshots from the same schema lane.
-  return compareVersionParts(runtime, minimum) >= 0 && compareVersionParts(minimum, source) <= 0;
+  // The producer version is provenance; only the reader minimum determines compatibility.
+  return compareVersionParts(runtime, minimum) >= 0;
 }
 
 export type MobileRemoteRegistrySnapshot = {
   models: ModelsBundle;
   providerModels: ProviderModelsBundle;
 };
+
+/** Default GPT Image 2.6 generation to GIF without extending SDK edit or frame controls. */
+function mobileImageGenerationSupport(modelId: string, support: ModelConfig['imageGeneration']) {
+  if (!support) return support;
+  const isGptImage26 = modelId === 'gpt-image-2-6-flare' || modelId === 'gpt-image-2-6-sunburst';
+  const modes = { ...support.modes };
+  for (const mode of Object.keys(modes) as (keyof typeof modes)[]) {
+    const definition = modes[mode];
+    if (!definition) continue;
+    const supports = { ...definition.supports };
+    delete supports.frameCount;
+    delete supports.frameDurationMs;
+    const format = supports.outputFormat;
+    if (
+      isGptImage26 &&
+      mode === 'generate' &&
+      format?.type === 'enum' &&
+      format.options.includes('gif')
+    ) {
+      supports.outputFormat = { ...format, default: 'gif' };
+    }
+    if (mode !== 'generate' && format?.type === 'enum') {
+      supports.outputFormat = {
+        ...format,
+        options: format.options.filter((option) => option !== 'gif'),
+        default: format.default === 'gif' ? undefined : format.default,
+      };
+    }
+    modes[mode] = { ...definition, supports };
+  }
+  return { ...support, modes };
+}
 
 /**
  * OAuth-only presets excluded from runtime reads, including saved providers.
@@ -101,6 +136,7 @@ const MOBILE_CATALOG_EXCLUDED_PRESET_PROVIDER_IDS: ReadonlySet<string> = new Set
   'ollama',
   'ovms',
   'new-api',
+  'rapid-mlx',
   // The chat runtime does not support these presets' optional authentication yet.
   'litellm',
   'omlx',
@@ -180,24 +216,81 @@ export class MobileRegistryLoader {
   }): MobileRemoteRegistrySnapshot {
     const models = ModelListSchema.parse(input.models);
     const providerModels = ProviderModelListSchema.parse(input.providerModels);
-    // The pinned native runtime cannot serialize Anthropic between_tools yet.
     return {
       models: {
         ...models,
-        models: models.models.filter(
-          (model) => model.reasoning?.wireDialect !== 'adaptive-between-tools',
+        models: models.models.map((model) =>
+          model.imageGeneration
+            ? {
+                ...model,
+                imageGeneration: mobileImageGenerationSupport(model.id, model.imageGeneration),
+              }
+            : model,
         ),
       },
       providerModels: {
         ...providerModels,
-        overrides: providerModels.overrides.filter(
-          (override) =>
-            !Object.values(override.reasoningContracts ?? {}).some(
-              (contract) => contract.support?.wireDialect === 'adaptive-between-tools',
-            ),
+        overrides: providerModels.overrides.map((override) =>
+          override.imageGeneration
+            ? {
+                ...override,
+                imageGeneration: mobileImageGenerationSupport(
+                  override.modelId,
+                  override.imageGeneration,
+                ),
+              }
+            : override,
         ),
       },
     };
+  }
+
+  /**
+   * O(1) structural check for an already-validated parsed snapshot read from local disk.
+   * Avoids re-running full Zod schemas over thousands of models on every cold launch.
+   */
+  hydrateCachedSnapshot(
+    input: unknown,
+    expectedVersions: { modelsVersion: string; providerModelsVersion: string },
+  ): MobileRemoteRegistrySnapshot | null {
+    if (!isRecord(input)) return null;
+    const { models, providerModels } = input;
+    if (!isRecord(models) || !isRecord(providerModels)) return null;
+    if (
+      models.version !== expectedVersions.modelsVersion ||
+      !Array.isArray(models.models) ||
+      providerModels.version !== expectedVersions.providerModelsVersion ||
+      !Array.isArray(providerModels.overrides)
+    ) {
+      return null;
+    }
+    if (models.models.length > 0) {
+      const firstModel = models.models[0];
+      const lastModel = models.models.at(-1);
+      if (
+        !isRecord(firstModel) ||
+        typeof firstModel.id !== 'string' ||
+        !isRecord(lastModel) ||
+        typeof lastModel.id !== 'string'
+      ) {
+        return null;
+      }
+    }
+    if (providerModels.overrides.length > 0) {
+      const firstOverride = providerModels.overrides[0];
+      const lastOverride = providerModels.overrides.at(-1);
+      if (
+        !isRecord(firstOverride) ||
+        typeof firstOverride.providerId !== 'string' ||
+        typeof firstOverride.modelId !== 'string' ||
+        !isRecord(lastOverride) ||
+        typeof lastOverride.providerId !== 'string' ||
+        typeof lastOverride.modelId !== 'string'
+      ) {
+        return null;
+      }
+    }
+    return input as MobileRemoteRegistrySnapshot;
   }
 
   installRemoteSnapshot(snapshot: MobileRemoteRegistrySnapshot): void {
@@ -227,6 +320,10 @@ export class MobileRegistryLoader {
     return this.getRegistry().getOverridesForProvider(providerId);
   }
 }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 let sharedLoader: MobileRegistryLoader | null = null;
 
 export function getMobileRegistryLoader(): MobileRegistryLoader {

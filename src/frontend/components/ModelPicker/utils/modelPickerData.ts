@@ -8,12 +8,13 @@ export type ModelPickerModelItem = {
   model: Model;
   modelId: UniqueModelId;
   provider: Provider;
+  isCloudFree?: boolean;
 };
 
 export type ModelPickerGroup = {
   items: ModelPickerModelItem[];
   key: string;
-  provider: Provider;
+  provider: Pick<Provider, 'id' | 'name' | 'presetProviderId'>;
   title: string;
 };
 

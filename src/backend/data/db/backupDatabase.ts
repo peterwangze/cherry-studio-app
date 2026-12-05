@@ -3,11 +3,18 @@ import { Directory, File } from 'expo-file-system';
 import { backupDatabaseAsync, openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 
 import { BackupError } from '@/shared/contracts/backup';
-import { DEVICE_LOCAL_PREFERENCE_KEYS } from '@/shared/data/preference/preferenceSchema';
+import { getActiveProfile, isSameEnterpriseIdentity } from '@/shared/data/activeProfile';
+import {
+  DEVICE_LOCAL_PREFERENCE_KEYS,
+  ENTERPRISE_DEFAULT_MODEL_KEYS,
+} from '@/shared/data/preference/preferenceSchema';
 
+import { EnterpriseIdentitySchema } from '../profile';
 import { customSqlStatements } from './customSql';
 import { validateFileLibraryDatabase } from './fileLibraryValidation';
+import { applyDatabaseMigrations, type DatabaseMigrationProgress } from './migrationRunner';
 import { migrations } from './migrations';
+import { BACKUP_PROFILE_KEY, ENTERPRISE_SYNC_STATE_KEY } from './schemas/appState';
 
 export type BackupMigration = { when: number; sha256: string };
 export type BackupDatabaseVersion = { migrations: BackupMigration[] };
@@ -51,12 +58,76 @@ export async function withBackupDatabase<T>(
   }
 }
 
+/** A sealed snapshot of any SQLite database; its source stays open. */
 export async function captureDatabase(source: SQLiteDatabase, target: File): Promise<void> {
   await withBackupDatabase(target, async (destination) => {
     await backupDatabaseAsync({ sourceDatabase: source, destDatabase: destination });
     await sealDatabase(destination);
   });
   assertNoSidecars(target);
+}
+
+/**
+ * An enterprise copy records whose data it is, so only the same identity can restore it. It keeps
+ * conversations and Agents, delivered ones included, but none of the organization's own content:
+ * providers stay only as the model references Agents and messages hold, without keys; delivered
+ * Agents lose their instructions; delivered MCP servers, Skills and default models are left out.
+ * Without a sync state, a restore opens only after the first sync has delivered them again.
+ */
+export async function prepareEnterpriseBackup(db: SQLiteDatabase): Promise<void> {
+  // Restore always removes the stamp, so a live database never carries one.
+  const { identity } = getActiveProfile();
+  if (!identity) return;
+  const now = Date.now();
+  await db.execAsync('PRAGMA foreign_keys = ON; BEGIN IMMEDIATE');
+  try {
+    await db.runAsync("UPDATE user_provider SET api_keys = '[]'");
+    await db.runAsync("UPDATE agent SET instructions = '' WHERE managed_remote_id IS NOT NULL");
+    await db.runAsync(
+      'DELETE FROM agent_tool_binding WHERE mcp_server_id IN (SELECT id FROM mcp_server WHERE managed_remote_id IS NOT NULL)',
+    );
+    await db.runAsync('DELETE FROM mcp_server WHERE managed_remote_id IS NOT NULL');
+    await db.runAsync('DELETE FROM agent_global_skill WHERE managed_remote_id IS NOT NULL');
+    await db.runAsync(
+      `DELETE FROM preference WHERE scope = 'default' AND key IN (${ENTERPRISE_DEFAULT_MODEL_KEYS.map(() => '?').join(',')})`,
+      ...ENTERPRISE_DEFAULT_MODEL_KEYS,
+    );
+    await db.runAsync('DELETE FROM app_state WHERE key = ?', ENTERPRISE_SYNC_STATE_KEY);
+    await db.runAsync(
+      'INSERT INTO app_state (key, value, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      BACKUP_PROFILE_KEY,
+      JSON.stringify(identity),
+      now,
+      now,
+    );
+    await db.execAsync('COMMIT');
+  } catch (error) {
+    await db.execAsync('ROLLBACK');
+    throw error;
+  }
+  // Free pages keep removed rows, including keys the live database replaced earlier.
+  await db.execAsync('VACUUM');
+}
+
+async function readBackupProfile(db: SQLiteDatabase) {
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM app_state WHERE key = ?',
+    BACKUP_PROFILE_KEY,
+  );
+  if (!row) return null;
+  try {
+    return EnterpriseIdentitySchema.parse(JSON.parse(row.value));
+  } catch {
+    throw new BackupError('invalid');
+  }
+}
+
+/** A backup restores only into the data it came from: local data or the same enterprise identity. */
+export async function assertBackupBelongsToActiveProfile(db: SQLiteDatabase): Promise<void> {
+  const source = await readBackupProfile(db);
+  const { identity } = getActiveProfile();
+  if (source ? !(identity && isSameEnterpriseIdentity(source, identity)) : identity)
+    throw new BackupError('other-account');
 }
 
 async function sealDatabase(db: SQLiteDatabase): Promise<void> {
@@ -72,29 +143,15 @@ export function assertNoSidecars(file: File): void {
   }
 }
 
-async function applyMigrations(db: SQLiteDatabase, count: number): Promise<void> {
-  await db.execAsync(`CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
-    id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric
-  )`);
-  const applied = await db.getAllAsync<{ created_at: number }>(
-    'SELECT created_at FROM __drizzle_migrations ORDER BY created_at',
-  );
-  for (const entry of migrations.journal.entries.slice(applied.length, count)) {
-    await db.execAsync('BEGIN IMMEDIATE');
-    try {
-      for (const sql of migrationSql(entry.idx).split('--> statement-breakpoint'))
-        await db.execAsync(sql);
-      await db.runAsync(
-        'INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)',
-        '',
-        entry.when,
-      );
-      await db.execAsync('COMMIT');
-    } catch (error) {
-      await db.execAsync('ROLLBACK');
-      throw error;
-    }
+async function applyMigrations(
+  db: SQLiteDatabase,
+  count: number,
+  onProgress?: (progress: DatabaseMigrationProgress) => void,
+): Promise<void> {
+  for (const entry of migrations.journal.entries.slice(0, count)) {
+    migrationSql(entry.idx);
   }
+  await applyDatabaseMigrations(db, migrations, { onProgress, targetCount: count });
 }
 
 async function validateBackupVersion(version: BackupDatabaseVersion): Promise<void> {
@@ -199,16 +256,30 @@ async function copyBackupRows(db: SQLiteDatabase, source: File): Promise<void> {
           ).map((column) => identifierKey(column.name)),
         );
         if (
-          columns.some(
-            (column) =>
-              !sourceColumns.has(column.name) && column.notnull && column.dflt_value === null,
-          )
+          columns.some((column) => {
+            if (sourceColumns.has(column.name)) return false;
+            // These values are backfilled only when restoring a database from before their
+            // migrations. A backup claiming the newer schema must carry the persisted values.
+            const isTranscriptColumn =
+              (name === 'agent_session' &&
+                (column.name === 'active_node_id' || column.name === 'last_pos')) ||
+              (name === 'agent_session_message' &&
+                (column.name === 'parent_id' ||
+                  column.name === 'siblings_group_id' ||
+                  column.name === 'pos' ||
+                  column.name === 'reply_id'));
+            return (column.notnull && column.dflt_value === null) || isTranscriptColumn;
+          })
         )
           throw new BackupError('invalid', `Missing required backup column in ${name}.`);
         const copiedColumns = columns
           .filter(
             (column) =>
               sourceColumns.has(column.name) &&
+              !(
+                name === 'agent_session' &&
+                (column.name === 'root_session_id' || column.name === 'family_last_activity_at')
+              ) &&
               !(name === 'agent_session_message' && column.name === 'fts_rowid'),
           )
           .map((column) => quoteIdentifier(column.name))
@@ -232,10 +303,11 @@ async function copyBackupRows(db: SQLiteDatabase, source: File): Promise<void> {
   }
 }
 
-/** Rebuild only the captured/extracted copy; never run source DDL or mutate the live database. */
+/** Rebuild only the private copy; exports regenerate its journal, restores require matching history. */
 export async function normalizeBackupDatabase(
   file: File,
   version: BackupDatabaseVersion,
+  purpose: 'export' | 'restore' = 'restore',
 ): Promise<void> {
   await validateBackupVersion(version);
   // Keep interrupted normalization inside the operation's existing cleanup boundary.
@@ -243,8 +315,11 @@ export async function normalizeBackupDatabase(
   directory.create();
   try {
     await withBackupDatabase(file, async (source) => {
-      await validateMigrationJournal(source, version);
+      if (purpose === 'restore') await validateMigrationJournal(source, version);
       await withBackupDatabase(new File(directory, 'cherry.db'), async (db) => {
+        // Match the source schema here, including part/output tables in 0018+.
+        // Older backups still hold inline parts. Their restore applies the remaining migrations
+        // after these records have been copied into the matching historical schema.
         await applyMigrations(db, version.migrations.length);
         await copyBackupRows(db, file);
         // Search row IDs and FTS tables are derived state, not portable records.
@@ -275,9 +350,10 @@ export function readDevicePreferences(db: SQLiteDatabase): Promise<DevicePrefere
 export async function prepareRestoredDatabase(
   file: File,
   preferences: DevicePreferenceRow[],
+  onProgress?: (progress: DatabaseMigrationProgress) => void,
 ): Promise<void> {
   await withBackupDatabase(file, async (db) => {
-    await applyMigrations(db, migrations.journal.entries.length);
+    await applyMigrations(db, migrations.journal.entries.length, onProgress);
     for (const sql of customSqlStatements) await db.execAsync(sql);
     await restoreDeviceState(db, preferences);
     await sealDatabase(db);
@@ -297,6 +373,7 @@ export async function restoreDeviceState(
       'UPDATE agent_session SET workspace_folder_id = NULL WHERE workspace_folder_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_folder WHERE id = agent_session.workspace_folder_id)',
     );
     await db.runAsync('DELETE FROM desktop_connection');
+    await db.runAsync('DELETE FROM app_state WHERE key = ?', BACKUP_PROFILE_KEY);
     await db.runAsync(
       "UPDATE agent_session_message SET status = 'interrupted', updated_at = ? WHERE status IN ('pending','streaming')",
       now,
@@ -311,6 +388,18 @@ export async function restoreDeviceState(
       await db.runAsync(
         'UPDATE plugin_authorization SET credential = ? WHERE id = ?',
         JSON.stringify({ storage: 'secure-store-v1', id: randomUUID() }),
+        grant.id,
+      );
+    }
+    const mcpGrants = await db.getAllAsync<{ id: string }>(
+      "SELECT id FROM mcp_server WHERE origin = 'remote' AND oauth IS NOT NULL",
+    );
+    for (const grant of mcpGrants) {
+      // Preserve the OAuth/client configuration, but never reuse a source profile's grant.
+      await db.runAsync(
+        "UPDATE mcp_server SET oauth = json_set(oauth, '$.authorizationId', ?), is_active = 0, updated_at = ? WHERE id = ?",
+        randomUUID(),
+        now,
         grant.id,
       );
     }

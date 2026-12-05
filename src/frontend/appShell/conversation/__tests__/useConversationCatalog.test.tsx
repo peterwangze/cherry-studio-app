@@ -4,7 +4,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import type { ConversationSource, AgentSummary, CatalogPage } from '../contracts';
 import { createConversationState } from '../conversationState';
-import { useConversationAgents, useConversationSummary } from '../useConversationCatalog';
+import { useConversationAgents, useConversationSessions } from '../useConversationCatalog';
 
 let mockSource: ConversationSource;
 jest.mock('../ConversationSourceBoundary', () => ({
@@ -19,11 +19,17 @@ function Consumer({ id }: { id: string }) {
   results.set(id, useConversationAgents());
   return null;
 }
-let summary: ReturnType<typeof useConversationSummary>;
-function Selected() {
-  const current = useConversationSummary('selected');
+let sessions: ReturnType<typeof useConversationSessions>;
+function Sessions({
+  enabled = true,
+  includeBranches = false,
+}: {
+  enabled?: boolean;
+  includeBranches?: boolean;
+}) {
+  const current = useConversationSessions(undefined, enabled, { includeBranches });
   useEffect(() => {
-    summary = current;
+    sessions = current;
   });
   return null;
 }
@@ -73,6 +79,160 @@ describe('catalog consumer ownership', () => {
       </QueryClientProvider>
     );
   }
+  it('discovers a desktop-created task result and refreshes again when its list reopens', async () => {
+    jest.useFakeTimers();
+    const result = {
+      ref: { source: mockSource.ref, sessionId: 'scheduled-result' },
+      agentId: 'a',
+      title: 'Daily scheduled report',
+      updatedAt: '2026-11-12T01:00:00.000Z',
+    };
+    const read = jest.fn(async () => ({ items: [] as (typeof result)[] }));
+    mockSource.catalog.listSessions = read;
+    const renderSessions = (enabled = true) => (
+      <QueryClientProvider client={query}>
+        <Sessions enabled={enabled} />
+      </QueryClientProvider>
+    );
+    try {
+      await act(async () => {
+        tree = create(renderSessions());
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockResolvedValue({ items: [result] });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(15_000);
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      // Deliver Query's batched notification after the poll completes.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1);
+      });
+      expect(sessions.items).toEqual([result]);
+      await act(async () => tree.update(renderSessions(false)));
+      const reads = read.mock.calls.length;
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+      expect(read).toHaveBeenCalledTimes(reads);
+      await act(async () => tree.update(renderSessions()));
+      expect(read).toHaveBeenCalledTimes(reads + 1);
+    } finally {
+      await act(async () => tree?.unmount());
+      query.clear();
+      jest.useRealTimers();
+    }
+  });
+  it('keeps local session lists on their existing event-driven refresh policy', async () => {
+    jest.useFakeTimers();
+    mockSource = { ...mockSource, ref: { kind: 'local' } };
+    const read = jest.fn(async () => ({ items: [] }));
+    mockSource.catalog.listSessions = read;
+    try {
+      await act(async () => {
+        tree = create(
+          <QueryClientProvider client={query}>
+            <Sessions />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(45_000);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => tree?.unmount());
+      query.clear();
+      jest.useRealTimers();
+    }
+  });
+  it('reuses a fresh subscribed catalog when its consumer remounts', async () => {
+    mockSource = { ...mockSource, ref: { kind: 'local' } };
+    const read = jest.fn(async () => ({ items: [] }));
+    mockSource.catalog.listSessions = read;
+    mockSource.catalog.subscribe = () => () => {};
+    const renderSessions = (mounted: boolean) => (
+      <QueryClientProvider client={query}>{mounted ? <Sessions /> : null}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      tree = create(renderSessions(true));
+    });
+    for (let i = 0; i < 20 && !sessions.isSuccess; i++) await act(tick);
+    expect(sessions.isSuccess).toBe(true);
+
+    await act(async () => tree.update(renderSessions(false)));
+    await act(async () => tree.update(renderSessions(true)));
+
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ kind: 'desktop', connectionId: 'pc' }, 2],
+    [{ kind: 'local' }, 1],
+  ] as const)(
+    'refreshes the agent catalog according to the subscribed source %j on remount',
+    async (ref, expectedReads) => {
+      mockSource = { ...mockSource, ref };
+      mockSource.catalog.subscribe = () => () => {};
+
+      await act(async () => {
+        tree = create(render(false));
+      });
+      await act(async () => requests[0].resolve({ items: [] }));
+      await waitForCatalog('b');
+      expect(results.get('b')?.isStale).toBe(false);
+      await act(async () =>
+        tree.update(<QueryClientProvider client={query}>{null}</QueryClientProvider>),
+      );
+      await act(async () => tree.update(render(false)));
+
+      expect(results.get('b')?.isSuccess).toBe(true);
+      expect(requests).toHaveLength(expectedReads);
+    },
+  );
+
+  it('switches between independent flat and grouped session caches', async () => {
+    mockSource = { ...mockSource, ref: { kind: 'local' } };
+    const root = { ref: { source: mockSource.ref, sessionId: 'root' }, title: 'Main' };
+    const branch = {
+      ref: { source: mockSource.ref, sessionId: 'branch' },
+      title: 'Branch',
+      forkedFromSessionId: 'root',
+    };
+    mockSource.catalog.listSessions = jest.fn(
+      async ({
+        includeBranches,
+      }: Parameters<ConversationSource['catalog']['listSessions']>[0]) => ({
+        items: includeBranches ? [branch, root] : [root],
+      }),
+    );
+    const renderSessions = (includeBranches: boolean) => (
+      <QueryClientProvider client={query}>
+        <Sessions includeBranches={includeBranches} />
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      tree = create(renderSessions(false));
+    });
+    for (let i = 0; i < 20 && !sessions.isSuccess; i++) await act(tick);
+    expect(sessions.items).toEqual([root]);
+
+    await act(async () => tree.update(renderSessions(true)));
+    for (let i = 0; i < 20 && !sessions.isSuccess; i++) await act(tick);
+    expect(sessions.items).toEqual([branch, root]);
+
+    await act(async () => tree.update(renderSessions(false)));
+    expect(sessions.items).toEqual([root]);
+    expect(query.getQueryCache().getAll()).toHaveLength(2);
+  });
   it.each(['synchronizing', 'offline', 'suspended'] as const)(
     'waits without loading while the source is %s, then loads after connecting',
     async (reason) => {
@@ -260,14 +420,14 @@ describe('catalog consumer ownership', () => {
         .every((entry) => entry.state.data === undefined),
     ).toBe(true);
   });
-  it('coalesces metadata changes and releases selected reads on retirement', async () => {
+  it('coalesces metadata changes and releases the session list on retirement', async () => {
     const listeners = new Set<(kind: 'agents' | 'sessions') => void>();
-    const readSession = jest.fn(async () => ({
-      ref: { source: { kind: 'local' as const }, sessionId: 'selected' },
-      agentId: 'agent',
-      title: 'Before',
-    }));
-    mockSource.catalog.readSession = readSession;
+    mockSource = { ...mockSource, ref: { kind: 'local' } };
+    const makePage = (title: string) => ({
+      items: [{ ref: { source: mockSource.ref, sessionId: 'selected' }, agentId: 'agent', title }],
+    });
+    const listSessions = jest.fn(async () => makePage('Before'));
+    mockSource.catalog.listSessions = listSessions;
     mockSource.catalog.subscribe = (listener) => {
       listeners.add(listener);
       return () => {
@@ -277,17 +437,13 @@ describe('catalog consumer ownership', () => {
     await act(async () => {
       tree = create(
         <QueryClientProvider client={query}>
-          <Selected />
+          <Sessions />
         </QueryClientProvider>,
       );
     });
-    for (let i = 0; i < 20 && !summary.data; i++) await act(tick);
-    expect(summary.data?.title).toBe('Before');
-    readSession.mockResolvedValue({
-      ref: { source: { kind: 'local' }, sessionId: 'selected' },
-      agentId: 'agent',
-      title: 'After',
-    });
+    for (let i = 0; i < 20 && !sessions.items[0]; i++) await act(tick);
+    expect(sessions.items[0]?.title).toBe('Before');
+    listSessions.mockResolvedValue(makePage('After'));
     await act(async () => {
       for (const listener of listeners) {
         listener('agents');
@@ -296,11 +452,11 @@ describe('catalog consumer ownership', () => {
       }
       await new Promise((resolve) => setTimeout(resolve, 350));
     });
-    for (let i = 0; i < 20 && summary.data?.title !== 'After'; i++) await act(tick);
-    expect(summary.data?.title).toBe('After');
-    expect(readSession).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < 20 && sessions.items[0]?.title !== 'After'; i++) await act(tick);
+    expect(sessions.items[0]?.title).toBe('After');
+    expect(listSessions).toHaveBeenCalledTimes(2);
     await act(async () => state.set({ availability: { state: 'disabled', reason: 'retired' } }));
-    expect(summary.data).toBeUndefined();
+    expect(sessions.data).toBeUndefined();
     expect(
       query
         .getQueryCache()
@@ -315,6 +471,6 @@ describe('catalog consumer ownership', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 350));
     });
-    expect(readSession).toHaveBeenCalledTimes(2);
+    expect(listSessions).toHaveBeenCalledTimes(2);
   });
 });

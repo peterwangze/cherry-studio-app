@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useRef } from 'react';
+import type { CanvasRef } from '@shopify/react-native-skia';
+import { useCallback, useRef } from 'react';
 import {
   cancelAnimation,
   runOnJS,
   type SharedValue,
   useAnimatedReaction,
+  useReducedMotion,
   withSequence,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
+
+import { useCommittedCallback } from '@/frontend/hooks/useCommittedCallback';
 
 import { checkSpringConfig, LOGO_DRAW_SEGMENTS, logoDrawTiming } from '../utils/constants';
 
@@ -36,20 +40,21 @@ export function useLogoDrawProgress({
   controlled,
   autoPlay,
   onSettle,
-}: UseLogoDrawProgressOptions): { play: () => void; finish: () => void } {
-  // Keep the settle callback identity-stable so play() and the animated
-  // reaction never rebuild when the caller passes a fresh closure.
-  const settleRef = useRef(onSettle);
-  useEffect(() => {
-    settleRef.current = onSettle;
-  }, [onSettle]);
-  const settle = useCallback(() => settleRef.current(), []);
+}: UseLogoDrawProgressOptions) {
+  const reducedMotion = useReducedMotion();
+  const settle = useCommittedCallback(onSettle);
+  const attached = useRef(false);
 
   const play = useCallback(() => {
     if (controlled) {
       return;
     }
     cancelAnimation(progress);
+    if (reducedMotion) {
+      progress.value = 1;
+      settle();
+      return;
+    }
     progress.value = 0;
     progress.value = withSequence(
       withTiming(LOGO_DRAW_SEGMENTS.check.from, logoDrawTiming),
@@ -59,7 +64,7 @@ export function useLogoDrawProgress({
         }
       }),
     );
-  }, [controlled, progress, settle]);
+  }, [controlled, progress, reducedMotion, settle]);
 
   const finish = useCallback(() => {
     if (controlled) {
@@ -70,11 +75,28 @@ export function useLogoDrawProgress({
     settle();
   }, [controlled, progress, settle]);
 
-  useEffect(() => {
-    if (autoPlay && !controlled) {
-      play();
-    }
-  }, [autoPlay, controlled, play]);
+  const attachCanvas = useCallback(
+    (canvas: CanvasRef | null) => {
+      if (!canvas) return;
+      attached.current = true;
+      return () => {
+        attached.current = false;
+        if (!controlled) cancelAnimation(progress);
+      };
+    },
+    [controlled, progress],
+  );
+
+  const playAttached = useCommittedCallback(() => {
+    if (attached.current && autoPlay && !controlled) play();
+  });
+  useAnimatedReaction(
+    () => ({ enabled: autoPlay && !controlled, reducedMotion }),
+    ({ enabled }) => {
+      if (enabled) runOnJS(playAttached)();
+    },
+    [autoPlay, controlled, progress, reducedMotion],
+  );
 
   useAnimatedReaction(
     () => progress.value >= 1,
@@ -86,5 +108,5 @@ export function useLogoDrawProgress({
     [controlled, progress],
   );
 
-  return { play, finish };
+  return { play, finish, attachCanvas };
 }

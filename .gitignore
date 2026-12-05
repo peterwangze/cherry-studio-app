@@ -45,9 +45,18 @@ yarn-error.*
 /ios
 /android
 /modules/*/android/build/
+/modules/ssh/.cache/
 
 .zed/*
 .idea/*
 
 # eslint
 .eslintcache
+
+# AI coding assistants & local tooling
+.context/
+.devin/config.local.json
+.claude/settings.local.json
+.claude/worktrees/
+.cindy-worktrees/
+.playwright-cli/

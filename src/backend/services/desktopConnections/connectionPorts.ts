@@ -1,6 +1,7 @@
-import type { DirectEndpoint } from '@cherrystudio/remote-protocol';
+import type { DirectEndpoint, RelayEndpoint } from '@cherrystudio/remote-protocol';
 
 import type { DesktopConnectionService } from '@/backend/data/services/DesktopConnectionService';
+import type { RelayAdmissionReason } from '@/shared/contracts/relayAdmission';
 
 import type { DesktopSession } from './DesktopSession';
 
@@ -17,7 +18,8 @@ export type DesktopLeaseState = {
     | 'no-location'
     | 'discovery-unavailable'
     | 'unreachable'
-    | 'unsupported-version';
+    | 'unsupported-version'
+    | RelayAdmissionReason;
 };
 /** Backend-only domain ownership; frontend modules receive credential-free projections. */
 export interface DesktopDomainLease {
@@ -50,6 +52,7 @@ export type PersistentDesktopConnection = {
 export type DesktopConnectionTarget = {
   desktopIdentity: string;
   endpoints: DirectEndpoint[];
+  relay?: RelayEndpoint | null;
 };
 export type DesktopBindingInvalidation = {
   connectionId: string;
@@ -57,6 +60,7 @@ export type DesktopBindingInvalidation = {
   grantId?: string;
 };
 export interface DesktopConnections {
+  prewarmAgent(id: string, signal: AbortSignal): Promise<DesktopDomainLease | undefined>;
   subscribeInvalidation(listener: (event: DesktopBindingInvalidation) => void): () => void;
   retain(id: string, domain: DesktopDomain, signal: AbortSignal): Promise<DesktopDomainLease>;
   revoke(id: string, domain: DesktopDomain, grantId: string): Promise<void>;

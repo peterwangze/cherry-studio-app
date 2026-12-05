@@ -6,6 +6,7 @@ import type {
   ConversationView,
   EntryId,
   EntryRecord,
+  JsonObject,
   LiveState,
   SubmissionId,
   SubmissionRecord,
@@ -19,6 +20,7 @@ import type { RuntimeConversationEvent, RuntimeDurableTurn } from '../../durable
 import { PiDurableObserver } from '../PiDurableObserver';
 import { detachedJson, piSubmissionMetadata } from '../piDurableProjection';
 import type { PiDurableRuntime } from '../PiDurableRuntime';
+import { PiPendingApprovalsDoc, PiPendingQuestionsDoc } from '../piPendingInteractions';
 
 const inputId = 1 as SubmissionId;
 const taskId = 42 as TaskId;
@@ -76,7 +78,9 @@ function view(
 function attach(initial = view(), records: SubmissionRecord[] = []) {
   const stored = new Map(records.map((record) => [record.id, record]));
   const history = new Map<SubmissionId, EntryRecord[]>();
+  const metadataOverrides = new Map<SubmissionId, JsonObject>();
   const metadata = (record: SubmissionRecord) =>
+    metadataOverrides.get(record.id) ??
     piSubmissionMetadata(
       {
         requestId: record.requestId!,
@@ -91,11 +95,34 @@ function attach(initial = view(), records: SubmissionRecord[] = []) {
     );
   let advance!: Parameters<WatchHandle<ConversationView>['start']>[0];
   let commit!: (records: readonly SubmissionRecord[]) => void;
+  let interactionCommitted!: () => void;
+  let metadataCommitted!: () => void;
+  const documents = new Map<string, JsonObject>();
   const detach = jest.fn();
+  const submissionMetadata = jest.fn(async (record: SubmissionRecord) => metadata(record));
   const turnEntries = jest.fn(
     async (_session: string, record: SubmissionRecord) => history.get(record.id) ?? [],
   );
+  const contextUsageEstimate = jest.fn(
+    async (): Promise<{ tokens: number; estimated?: boolean }> => ({ tokens: 100 }),
+  );
+  const latestInput = jest.fn(async (_session: string, through: EntryId) => {
+    const record = [...stored.values()]
+      .filter((item) => item.entry !== undefined && item.entry <= through)
+      .sort((a, b) => Number(b.entry) - Number(a.entry))[0];
+    return record ? { record, metadata: metadata(record) } : undefined;
+  });
   const runtime = {
+    observePendingInteractions: (_conversationId: ConversationId, listener: () => void) => {
+      interactionCommitted = listener;
+      return () => {};
+    },
+    observeSubmissionMetadata: (listener: () => void) => {
+      metadataCommitted = listener;
+      return () => {};
+    },
+    snapshotDocument: async (token: { definition: { kind: string } }) =>
+      documents.get(token.definition.kind),
     observeSubmissions: async (_session: string, listener: typeof commit) => {
       commit = listener;
       return detach;
@@ -109,8 +136,10 @@ function attach(initial = view(), records: SubmissionRecord[] = []) {
     }),
     submissions: async (ids: readonly SubmissionId[]) =>
       ids.map((id) => ({ record: stored.get(id)!, metadata: metadata(stored.get(id)!) })),
-    submissionMetadata: async (record: SubmissionRecord) => metadata(record),
+    submissionMetadata,
     turnEntries,
+    contextUsageEstimate,
+    latestInput,
   } as unknown as PiDurableRuntime;
   const events: RuntimeConversationEvent[] = [];
   const waiters: ((turn: RuntimeDurableTurn) => void)[] = [];
@@ -122,8 +151,21 @@ function attach(initial = view(), records: SubmissionRecord[] = []) {
     observer,
     events,
     history,
+    metadataOverrides,
+    submissionMetadata,
     turnEntries,
+    contextUsageEstimate,
+    latestInput,
     detach,
+    documents,
+    notifyInteractions: async () => {
+      interactionCommitted();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    notifyMetadata: async () => {
+      metadataCommitted();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
     latest: () => events.findLast((event) => event.type === 'turn.updated')!.turn,
     advance: (value: ConversationView) =>
       advance({ kind: 'value', value, ops: [], retired: false }, BACKGROUND_CONTEXT),
@@ -144,6 +186,268 @@ function attach(initial = view(), records: SubmissionRecord[] = []) {
       }),
   };
 }
+
+test('projects custom commits without a LiveDoc frame and ignores completed slots and equivalent updates', async () => {
+  const live: LiveState = {
+    tools: [{ callId: 'asked', name: 'ask_user_question', status: 'waiting', taskId }],
+    nestedTools: [
+      {
+        callId: 'script/1',
+        parentCallId: 'script',
+        parentTaskId: 20 as TaskId,
+        taskId: 43 as TaskId,
+        name: 'create_file',
+        status: 'sleeping',
+        arguments: {},
+      },
+    ],
+  };
+  const state = attach(view(live));
+  const approvalKind = PiPendingApprovalsDoc.definition.kind;
+  const questionKind = PiPendingQuestionsDoc.definition.kind;
+  const approval = {
+    taskId: 43,
+    key: 'script/1',
+    toolCallId: 'script/1',
+    turnId: 'turn',
+    requestId: 'request',
+    toolRef: { source: 'builtin', capabilityId: 'create_file' },
+    providerName: 'create_file',
+    displayName: 'Create file',
+    input: { name: 'note', size: 1 },
+    requestedAt: 2,
+  };
+  const question = {
+    taskId,
+    key: 'asked',
+    toolCallId: 'asked',
+    turnId: 'turn',
+    requestId: 'request',
+    question: {
+      questions: [{ id: 'first', question: 'Which one?', selection: 'single', options: [] }],
+    },
+    requestedAt: 3,
+  };
+  state.documents.set(questionKind, {
+    items: {
+      asked: question,
+      reusedOtherTask: { ...question, taskId: 999 },
+      stale: { ...question, toolCallId: 'stale' },
+    },
+  });
+  const observed = await state.observer.start();
+  try {
+    expect(observed.pendingQuestion).toMatchObject({
+      toolCallId: 'asked',
+      question: question.question,
+    });
+    expect(observed.pendingApprovals).toEqual([]);
+    state.documents.set(approvalKind, {
+      items: {
+        approval,
+        reusedOtherTask: { ...approval, taskId: 999, requestedAt: 1 },
+        stale: { ...approval, toolCallId: 'stale', requestedAt: 1 },
+      },
+    });
+    await state.notifyInteractions();
+    expect(state.events).toEqual([
+      {
+        type: 'approvals.updated',
+        approvals: [expect.objectContaining({ id: 'approval', toolCallId: 'script/1' })],
+      },
+    ]);
+    state.documents.set(approvalKind, {
+      items: {
+        approval: { ...approval, input: { size: 1, name: 'note' } },
+      },
+    });
+    await state.notifyInteractions();
+    expect(state.events).toHaveLength(1);
+    await state.advance(
+      view({
+        tools: [{ ...live.tools![0]!, status: 'done' }],
+        nestedTools: [{ ...live.nestedTools![0]!, status: 'done' }],
+      }),
+    );
+    expect(state.events.slice(1)).toEqual([
+      { type: 'approvals.updated', approvals: [] },
+      { type: 'question.updated', question: null },
+    ]);
+    // Reusing the same callId on a new task must not resurface stale approvals or questions.
+    await state.advance(
+      view({
+        tools: [
+          { callId: 'asked', name: 'ask_user_question', status: 'running', taskId: 88 as TaskId },
+        ],
+        nestedTools: [
+          {
+            callId: 'script/1',
+            parentCallId: 'script',
+            parentTaskId: 20 as TaskId,
+            taskId: 89 as TaskId,
+            name: 'create_file',
+            status: 'running',
+            arguments: {},
+          },
+        ],
+      }),
+    );
+    expect(state.events).toHaveLength(3);
+  } finally {
+    await state.observer.stop();
+  }
+});
+
+test('a steer owns subsequent streaming output while the preceding reply settles in place', async () => {
+  const first = input(1);
+  const second = input(3);
+  const state = attach(
+    view({ run }, [
+      { id: 1 as EntryId, conversationId, kind: 'pi.user' },
+      entry(2, 'Earlier answer'),
+    ]),
+    [first, second],
+  );
+  await state.observer.start();
+  await state.advance(
+    view(
+      {
+        run: { ...run, inputs: [first.id, second.id] },
+        generation: { attempt: 0, message: response('New answer') },
+      },
+      [{ id: 3 as EntryId, conversationId, kind: 'pi.user' }],
+    ),
+  );
+  const turns = state.events
+    .filter((event) => event.type === 'turn.updated')
+    .map((event) => event.turn);
+  const previous = turns.findLast((turn) => turn.userMessageId === 'user-1')!;
+  expect(previous.status).toBe('completed');
+  expect(JSON.stringify(previous.parts)).toContain('Earlier answer');
+  expect(JSON.stringify(previous.parts)).not.toContain('New answer');
+  expect(
+    JSON.stringify(turns.findLast((turn) => turn.userMessageId === 'user-3')!.parts),
+  ).toContain('New answer');
+  await state.observer.stop();
+});
+
+test('refreshes an idle context after background compaction and restores it on attachment', async () => {
+  const completed: SubmissionRecord = { ...input(), status: 'done', answer: 2 as EntryId };
+  const fixture = attach(view({}, [entry(2, 'Answer')]), [completed]);
+  fixture.contextUsageEstimate
+    .mockResolvedValueOnce({ tokens: 90_000 })
+    .mockResolvedValueOnce({ tokens: 12_000, estimated: true });
+  try {
+    expect(await fixture.observer.start()).toMatchObject({
+      activeTurn: null,
+      contextUsage: { messageId: 'assistant-1', tokens: 90_000 },
+    });
+    const compacted = view({}, [
+      { id: 10 as EntryId, conversationId, kind: 'pi.compaction', data: { reason: 'threshold' } },
+    ]);
+    await fixture.advance(compacted);
+    expect(fixture.events).toContainEqual({
+      type: 'context.usage.updated',
+      usage: { messageId: 'assistant-1', tokens: 12_000, estimated: true, canCompact: true },
+    });
+    await fixture.advance({ ...compacted, docs: { ...compacted.docs, 'pi.live': {} } });
+    expect(fixture.contextUsageEstimate).toHaveBeenCalledTimes(2);
+    await fixture.advance({
+      ...compacted,
+      conversation: { ...compacted.conversation, id: 2 as ConversationId },
+    });
+    expect(fixture.contextUsageEstimate).toHaveBeenCalledTimes(3);
+  } finally {
+    await fixture.observer.stop();
+  }
+});
+
+test('reanchors usage when a coalesced run commits before its submission notification', async () => {
+  const fixture = attach(view({}, [entry(2, 'Old answer')]), [
+    { ...input(), status: 'done', answer: 2 as EntryId },
+  ]);
+  try {
+    await fixture.observer.start();
+    await fixture.advance(view({}, [entry(4, 'New answer')]));
+    const terminal = fixture.terminal(3);
+    fixture.notify({ ...input(3), status: 'done', answer: 4 as EntryId });
+    await terminal;
+    expect(fixture.events).toContainEqual({
+      type: 'context.usage.updated',
+      usage: { messageId: 'assistant-3', tokens: 100, canCompact: true },
+    });
+    expect(fixture.contextUsageEstimate).toHaveBeenCalledTimes(2);
+  } finally {
+    await fixture.observer.stop();
+  }
+});
+
+test('keeps the last context usage and processes later frames after a transient live read failure', async () => {
+  const fixture = attach(view({}, [entry(2, 'Answer')]), [
+    { ...input(), status: 'done', answer: 2 as EntryId },
+  ]);
+  fixture.contextUsageEstimate
+    .mockResolvedValueOnce({ tokens: 100 })
+    .mockRejectedValueOnce(new Error('Temporary read failure'))
+    .mockResolvedValueOnce({ tokens: 120 });
+  const records: LogRecord[] = [];
+  const dispose = installLogWriter((record) => records.push(record));
+  try {
+    expect(await fixture.observer.start()).toMatchObject({
+      contextUsage: { messageId: 'assistant-1', tokens: 100 },
+    });
+    await fixture.advance(view({}, [entry(3, 'Next')]));
+    expect(records).toContainEqual(
+      expect.objectContaining({ level: 'warn', message: 'Could not update Pi context usage' }),
+    );
+    expect(fixture.events.filter(({ type }) => type === 'context.usage.updated')).toEqual([]);
+
+    await fixture.advance(view({}, [entry(4, 'Later')]));
+    expect(fixture.events).toContainEqual({
+      type: 'context.usage.updated',
+      usage: { messageId: 'assistant-1', tokens: 120, canCompact: true },
+    });
+    expect(fixture.events.some(({ type }) => type === 'projection.failed')).toBe(false);
+  } finally {
+    dispose();
+    await fixture.observer.stop();
+  }
+});
+
+test('reports storage exhaustion from a live projection to the host', async () => {
+  const fixture = attach(view({}, [entry(2, 'Answer')]), [
+    { ...input(), status: 'done', answer: 2 as EntryId },
+  ]);
+  await fixture.observer.start();
+  const error = new Error('Row too big to fit into CursorWindow');
+  fixture.contextUsageEstimate.mockRejectedValueOnce(error);
+  try {
+    await expect(fixture.advance(view({}, [entry(3, 'Next')]))).rejects.toBe(error);
+    expect(fixture.events).toContainEqual({ type: 'projection.failed', error });
+  } finally {
+    await fixture.observer.stop();
+  }
+});
+
+test('retains the context anchor when a terminal notification precedes its watch frame', async () => {
+  const fixture = attach(view({}, [entry(2, 'Old answer')]), [
+    { ...input(), status: 'done', answer: 2 as EntryId },
+  ]);
+  try {
+    await fixture.observer.start();
+    const terminal = fixture.terminal(3);
+    fixture.notify({ ...input(3), status: 'done', answer: 4 as EntryId });
+    await terminal;
+    expect(fixture.events).toContainEqual({ type: 'context.usage.updated', usage: null });
+    await fixture.advance(view({}, [entry(4, 'New answer')]));
+    expect(fixture.events).toContainEqual({
+      type: 'context.usage.updated',
+      usage: { messageId: 'assistant-3', tokens: 100, canCompact: true },
+    });
+  } finally {
+    await fixture.observer.stop();
+  }
+});
 
 test('reads full uncommitted reasoning on demand without changing the status-only observation', async () => {
   const text = 'Keep the earliest thinking too.\n'.repeat(200);
@@ -581,6 +885,29 @@ test('settles several coalesced inputs independently and ignores continue submis
   }
 });
 
+test('a completed coalesced batch settles empty earlier replies even without a live frame', async () => {
+  const fixture = attach();
+  fixture.history.set(inputId, [{ id: 1 as EntryId, conversationId, kind: 'pi.user' }]);
+  fixture.history.set(3 as SubmissionId, [entry(4, 'Combined answer')]);
+  try {
+    await fixture.observer.start();
+    const first = fixture.terminal(1);
+    const second = fixture.terminal(3);
+    fixture.notify(
+      { ...input(), status: 'done', answer: 4 as EntryId },
+      { ...input(3), status: 'done', answer: 4 as EntryId },
+    );
+    expect(await first).toMatchObject({ status: 'completed', hasAssistant: true, parts: [] });
+    expect(await second).toMatchObject({
+      status: 'completed',
+      hasAssistant: true,
+      parts: [{ type: 'text', text: 'Combined answer' }],
+    });
+  } finally {
+    await fixture.observer.stop();
+  }
+});
+
 test('detaches before draining reads and emits no settlement after stop', async () => {
   const fixture = attach();
   let release!: (entries: EntryRecord[]) => void;
@@ -602,4 +929,62 @@ test('detaches before draining reads and emits no settlement after stop', async 
   release([entry(2, 'finished after stop')]);
   await stopping;
   expect(fixture.events).toEqual([]);
+});
+
+test('does not re-read submissionMetadata or emit queued turn.updated on streaming frames until metadata commits', async () => {
+  const active = input(1);
+  const queued: SubmissionRecord = {
+    id: 2 as SubmissionId,
+    conversationId,
+    requestId: 'request-2',
+    type: 'input',
+    status: 'queued',
+  };
+  const withQueue = (text: string): ConversationView => ({
+    ...view({ run, generation: { attempt: 0, message: response(text) } }),
+    docs: {
+      'pi.live': detachedJson({ run, generation: { attempt: 0, message: response(text) } }),
+      'pi.inbox': { items: [{ id: queued.id, mode: 'followUp', content: 'Next' }] },
+    },
+  });
+  const fixture = attach(withQueue('A'), [active, queued]);
+  try {
+    const initial = await fixture.observer.start();
+    expect(initial.queue).toHaveLength(1);
+    expect(fixture.submissionMetadata).not.toHaveBeenCalled();
+
+    await fixture.advance(withQueue('AB'));
+    await fixture.advance(withQueue('ABC'));
+    expect(fixture.submissionMetadata).not.toHaveBeenCalled();
+    expect(
+      fixture.events.filter(
+        (event) => event.type === 'turn.updated' && event.turn.status === 'queued',
+      ),
+    ).toEqual([]);
+    expect(fixture.events.filter((event) => event.type === 'queue.updated')).toEqual([]);
+
+    fixture.metadataOverrides.set(
+      queued.id,
+      piSubmissionMetadata(
+        {
+          requestId: 'request-2',
+          turnId: 'turn-2',
+          userMessageId: 'user-2',
+          assistantMessageId: 'assistant-2',
+          createdAt: 1,
+          input: [{ type: 'text', text: 'Question' }],
+          metadata: { parentMessageId: 'assistant-1', steer: true },
+        },
+        [],
+      ),
+    );
+    await fixture.notifyMetadata();
+    expect(fixture.submissionMetadata).toHaveBeenCalledTimes(2);
+    expect(fixture.events.findLast((event) => event.type === 'queue.updated')).toMatchObject({
+      type: 'queue.updated',
+      queue: [expect.objectContaining({ metadata: expect.objectContaining({ steer: true }) })],
+    });
+  } finally {
+    await fixture.observer.stop();
+  }
 });

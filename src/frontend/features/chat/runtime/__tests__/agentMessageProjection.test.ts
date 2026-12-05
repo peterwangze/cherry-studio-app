@@ -1,3 +1,7 @@
+import {
+  deriveToolGroupSummary,
+  type ToolMessagePart,
+} from '@/frontend/components/Message/parts/tools/toolPartState';
 import { AgentMessageViewSchema, type AgentMessageView } from '@/shared/contracts/agent';
 import { createUniqueModelId } from '@/shared/data/types/model';
 import { readCherryMeta } from '@/shared/data/types/uiParts';
@@ -5,6 +9,7 @@ import { readCherryMeta } from '@/shared/data/types/uiParts';
 import {
   createAgentMessageListProjectionCache,
   createPendingChatMessages,
+  hydrateDeferredToolPart,
   mergeAgentMessageViews,
   toAgentMessageListItem,
   toAgentMessageListItems,
@@ -28,6 +33,20 @@ function message(id: string, overrides: Partial<AgentMessageView> = {}): AgentMe
 }
 
 describe('agentMessageProjection', () => {
+  test('projects sibling questions as question versions, not answer branches', () => {
+    const item = toAgentMessageListItem(
+      message('q2', {
+        role: 'user',
+        status: 'success',
+        siblings: [
+          { id: 'q1', modelId: null, status: 'success', siblingsGroupId: 0 },
+          { id: 'q2', modelId: null, status: 'success', siblingsGroupId: 0 },
+        ],
+      }),
+    );
+    expect(item?.questionBranch).toEqual({ siblings: ['q1', 'q2'] });
+    expect(item?.branch).toBeUndefined();
+  });
   test('a stale history page cannot replace newer message-owned translations', () => {
     const older = {
       sourceHash: 'a'.repeat(64),
@@ -93,6 +112,74 @@ describe('agentMessageProjection', () => {
         toolMetadata: { cherry: { tool: { type: 'mcp', serverId: 'server-1' } } },
         state: state === 'denied' ? 'output-denied' : state,
         ...(state === 'output-available' ? { output: value, mcpSource: source, mcpApp: app } : {}),
+      });
+    },
+  );
+
+  test.each(['output-available', 'error'] as const)(
+    'projects deferred %s summaries and hydrates detail without replacing canonical MCP metadata',
+    (state) => {
+      const sessionId = 'session-1';
+      const messageId = 'assistant-mcp';
+      const partId = 'tool-1';
+      const toolCallId = 'call-1';
+      const mcpSource = { serverId: 'server-1', connectionKey: `remote:${'a'.repeat(64)}` };
+      const mcpApp = { ...mcpSource, toolName: 'report', resourceUri: 'ui://report' };
+      const summary = {
+        status: 'error',
+        isError: true,
+        exitCode: 7,
+        filename: 'report.txt',
+        lineCount: 12,
+      };
+      const ref = { sessionId, messageId, partId, toolCallId, byteLength: 40000 };
+      const item = toAgentMessageListItem(
+        message(messageId, {
+          status: 'success',
+          parts: [
+            {
+              id: partId,
+              type: 'dynamic-tool',
+              toolCallId,
+              toolName: 'report',
+              title: 'Report',
+              toolRef: { source: 'mcp', serverId: mcpSource.serverId, rawToolName: 'report' },
+              state,
+              output: { $deferredToolResult: ref, artifacts: [], summary, mcpSource, mcpApp },
+            },
+          ],
+        }),
+      );
+      const part = item?.data.parts?.[0] as ToolMessagePart;
+      expect(part).toMatchObject({
+        state: state === 'error' ? 'output-error' : state,
+        deferredToolResult: ref,
+        output: summary,
+        mcpSource,
+        mcpApp,
+      });
+      expect(deriveToolGroupSummary([part]).dangerCount).toBe(1);
+
+      const value = { content: [{ type: 'text', text: 'full report' }], isError: true };
+      const confirmedApp = { ...mcpApp, resourceUri: 'ui://confirmed' };
+      const confirmedSource = { ...mcpSource, connectionKey: `remote:${'b'.repeat(64)}` };
+      const hydrated = hydrateDeferredToolPart(part, {
+        value,
+        artifacts: [],
+        mcpSource: confirmedSource,
+        mcpApp: confirmedApp,
+      });
+      expect(hydrated).toMatchObject({
+        output: value,
+        mcpSource: confirmedSource,
+        mcpApp: confirmedApp,
+      });
+      expect(hydrated.deferredToolResult).toBeUndefined();
+      expect(part.output).toEqual(summary);
+      expect(hydrateDeferredToolPart(part, null)).toMatchObject({
+        output: null,
+        mcpSource,
+        mcpApp,
       });
     },
   );
@@ -379,11 +466,18 @@ describe('agentMessageProjection', () => {
     expect(restored?.status).toBe('pending');
   });
 
-  test('keeps the same inline plugin snapshot in pending and persisted user messages', () => {
-    const pluginReferences = [
-      { type: 'plugin' as const, pluginId: 'feishu', label: '飞书', offset: 0 },
-    ];
-    const input = { type: 'text' as const, text: '飞书 查找文档', pluginReferences };
+  test.each([
+    {
+      type: 'text' as const,
+      text: '飞书 查找文档',
+      pluginReferences: [{ type: 'plugin' as const, pluginId: 'feishu', label: '飞书', offset: 0 }],
+    },
+    {
+      type: 'text' as const,
+      text: 'SSH · guoxu 这台机器有什么',
+      sshReferences: [{ type: 'ssh' as const, label: 'SSH · guoxu', offset: 0 }],
+    },
+  ])('keeps the inline display snapshot in pending and persisted user messages: $text', (input) => {
     const [pending] = createPendingChatMessages({
       userMessageId: 'user-1',
       assistantMessageId: 'assistant-1',
@@ -402,7 +496,7 @@ describe('agentMessageProjection', () => {
         type: 'text',
         text: input.text,
         state: 'done',
-        providerMetadata: { cherry: { references: pluginReferences } },
+        providerMetadata: { cherry: { references: input.pluginReferences ?? input.sshReferences } },
       },
     ]);
   });
@@ -914,6 +1008,48 @@ describe('agentMessageProjection', () => {
     const assistant = message('019ec992-a000-7000-8000-000000000002', { status: 'success' });
 
     expect(mergeAgentMessageViews([assistant], [user])).toEqual([user, assistant]);
+  });
+
+  test('parent order survives steering an older reservation and retry timestamps', () => {
+    const user = message('user', { role: 'user', parentId: null });
+    const first = message('first', { parentId: user.id, createdAt: '2026-08-25T00:00:05.000Z' });
+    const steer = message('steer', {
+      role: 'user',
+      parentId: first.id,
+      createdAt: '2026-08-25T00:00:01.000Z',
+    });
+    const reply = message('reply', { parentId: steer.id });
+    const followup = message('followup', { role: 'user', parentId: reply.id });
+    const expected = [user, first, steer, reply, followup];
+    expect(mergeAgentMessageViews([], [followup, reply, steer, first, user])).toEqual(expected);
+    expect(mergeAgentMessageViews([user, steer, followup], [reply, first])).toEqual(expected);
+    expect(mergeAgentMessageViews([user, followup, steer, first, reply], [])).toEqual(expected);
+  });
+
+  test('successive steer questions keep acceptance order before either answer exists', () => {
+    const original = message('original', { parentId: null, createdAt: '2026-08-25T00:00:00.000Z' });
+    const laterQueued = message('later-queued', {
+      role: 'user',
+      parentId: original.id,
+      createdAt: '2026-08-25T00:00:02.000Z',
+    });
+    const earlierQueued = message('earlier-queued', {
+      role: 'user',
+      parentId: 'guided-answer',
+      createdAt: '2026-08-25T00:00:01.000Z',
+    });
+    const answer = message('guided-answer', { parentId: laterQueued.id });
+    expect(mergeAgentMessageViews([original], [laterQueued, earlierQueued])).toEqual([
+      original,
+      laterQueued,
+      earlierQueued,
+    ]);
+    expect(mergeAgentMessageViews([original], [laterQueued, earlierQueued, answer])).toEqual([
+      original,
+      laterQueued,
+      answer,
+      earlierQueued,
+    ]);
   });
 
   test('keeps the saved position of a retried answer when its live creation time differs', () => {

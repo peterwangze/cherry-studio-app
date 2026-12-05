@@ -1,20 +1,17 @@
+import type { Href } from 'expo-router';
 import { createContext, use } from 'react';
 
 export type SidebarActions = {
   /** Closes an overlay and brings the chat back in front of any page beside the sidebar. */
   closeDrawer: () => void;
+  navigateToSession: (href: Href, event?: { preventDefault?: () => void }) => void;
   /** Closes an overlay without changing the page and waits for its closing transition. */
   prepareExternalNavigation: (signal: AbortSignal) => Promise<boolean>;
   /** Brings the chat back in front of any page beside the sidebar, leaving an overlay open. */
   returnToChat: () => void;
-  navigateAgents: () => void;
-  openLibrary: () => void;
-  openPlugins: () => void;
-  openSkills: () => void;
-  openPaintings: () => void;
+  openScheduledTasks: () => void;
   openSettings: () => void;
   openSearch?: () => void;
-  startNewChat: () => void;
 };
 
 export const SidebarActionsContext = createContext<SidebarActions | null>(null);

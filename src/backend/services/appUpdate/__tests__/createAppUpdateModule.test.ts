@@ -2,7 +2,9 @@ import * as Application from 'expo-application';
 import Constants from 'expo-constants';
 import { Linking, Platform } from 'react-native';
 
-import type { ApkUpdateRelease } from '@/shared/contracts/appUpdate';
+import { HttpError } from '@/backend/services/http';
+import type { NetworkRegion } from '@/backend/services/region';
+import type { ApkUpdateRelease, DomesticAppStore } from '@/shared/contracts/appUpdate';
 
 import { createAppUpdateModule } from '../createAppUpdateModule';
 import { runningUpdate } from '../runningUpdate';
@@ -16,16 +18,19 @@ jest.mock('expo-constants', () => ({
   __esModule: true,
   default: { expoConfig: { version: '9.0.0', extra: { isApkUpdatesEnabled: true } } },
 }));
-jest.mock('expo-localization', () => ({ getLocales: () => [{ regionCode: 'CN' }] }));
 jest.mock('react-native', () => ({ Platform: { OS: 'android' }, Linking: { openURL: jest.fn() } }));
 jest.mock('../runningUpdate', () => ({ runningUpdate: { channel: 'production-apk' } }));
 const mockNative = {
   isApkInstallationEnabled: jest.fn(() => true),
   installApk: jest.fn(async () => 'opened'),
   checkPlayUpdate: jest.fn(async () => ({ available: true, versionCode: 20 })),
+  getDomesticStore: jest.fn((): DomesticAppStore | null => 'oppo'),
+  openDomesticStore: jest.fn(async (_store: DomesticAppStore) => {}),
 };
 const mockGetNative = jest.fn(() => mockNative as typeof mockNative | null);
+const mockGetStorefrontCountry = jest.fn(async (): Promise<string | null> => null);
 jest.mock('../../../../../modules/app-update', () => ({
+  getNativeAppStoreUpdate: () => ({ getStorefrontCountry: mockGetStorefrontCountry }),
   getNativeAppUpdate: () => mockGetNative(),
 }));
 const mockDownload = {
@@ -41,15 +46,30 @@ jest.mock('../createApkDownload', () => ({ createApkDownload: () => mockDownload
 const mockCheckApk = jest.fn();
 const mockAssertApk = jest.fn();
 const mockCheckAppStore = jest.fn();
-jest.mock('../gitcodeRelease', () => ({
-  checkGitcodeRelease: (...args: unknown[]) => mockCheckApk(...args),
+const mockCheckNativeDomestic = jest.fn();
+jest.mock('../nativeDomesticStoreRelease', () => ({
+  checkNativeDomesticStoreRelease: (...args: unknown[]) => mockCheckNativeDomestic(...args),
+}));
+jest.mock('../apkRelease', () => ({
+  ...jest.requireActual('../apkRelease'),
   assertApkRelease: (...args: unknown[]) => mockAssertApk(...args),
+}));
+jest.mock('@/backend/services/http', () => ({
+  ...jest.requireActual('@/backend/services/http'),
+  createHttpClient: ({ baseUrl, operation }: { baseUrl: string; operation: string }) => ({
+    request: (request: unknown) => mockCheckApk(baseUrl, request, operation),
+  }),
 }));
 jest.mock('../appStoreRelease', () => ({
   checkAppStoreRelease: (...args: unknown[]) => mockCheckAppStore(...args),
 }));
 const mockPermission = jest.fn(async () => true);
-const create = () => createAppUpdateModule({ requestInstallPermission: mockPermission });
+const mockGetRegion = jest.fn(async (): Promise<NetworkRegion | null> => 'CN');
+const create = () =>
+  createAppUpdateModule({
+    getRegion: mockGetRegion,
+    requestInstallPermission: mockPermission,
+  });
 const apk: ApkUpdateRelease = {
   channel: 'apk',
   id: 'apk:1.10.0',
@@ -61,43 +81,233 @@ const apk: ApkUpdateRelease = {
   checksumUrl:
     'https://gitcode.com/CherryHQ/cherry-studio-app/releases/download/v1.10.0/SHA256SUMS',
 };
+const gitcodeApi = 'https://api.gitcode.com/api/v5';
+const githubApi = 'https://api.github.com';
+const githubApk: ApkUpdateRelease = {
+  ...apk,
+  downloadUrl: apk.downloadUrl.replace('gitcode.com', 'github.com'),
+  checksumUrl: apk.checksumUrl.replace('gitcode.com', 'github.com'),
+};
+const gitcodeMetadata = {
+  tag_name: 'v1.10.0',
+  prerelease: false,
+  release_status: 'latest',
+  assets: [
+    {
+      name: 'cherry-studio-1.10.0-android.apk',
+      type: 'attach',
+      browser_download_url: apk.downloadUrl,
+    },
+    { name: 'SHA256SUMS', type: 'attach', browser_download_url: apk.checksumUrl },
+  ],
+};
+const githubMetadata = {
+  ...gitcodeMetadata,
+  draft: false,
+  assets: gitcodeMetadata.assets.map((asset) => ({
+    ...asset,
+    browser_download_url: asset.browser_download_url.replace('gitcode.com', 'github.com'),
+  })),
+};
+
+function rateLimit(retryAfter?: string) {
+  return new HttpError('Rate limited', { kind: 'http', status: 429, retryAfter });
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockGetStorefrontCountry.mockResolvedValue(null);
+  mockGetRegion.mockResolvedValue('CN');
   mockGetNative.mockReturnValue(mockNative);
   mockNative.isApkInstallationEnabled.mockReturnValue(true);
   mockNative.checkPlayUpdate.mockResolvedValue({ available: true, versionCode: 20 });
-  mockCheckApk.mockResolvedValue({ status: 'available', ...apk });
+  mockNative.getDomesticStore.mockReturnValue('oppo');
+  mockCheckNativeDomestic.mockResolvedValue({ status: 'upToDate', currentVersion: '1.9.0' });
+  mockCheckApk.mockReset().mockImplementation(async (baseUrl, _request, operation) => {
+    if (operation !== 'apk.release') throw new Error(`Unexpected operation: ${operation}`);
+    return { data: baseUrl === gitcodeApi ? gitcodeMetadata : githubMetadata };
+  });
   mockDownload.getDownload.mockReturnValue({ status: 'idle' });
   jest.mocked(Linking.openURL).mockResolvedValue(undefined);
   jest.replaceProperty(globalThis, '__DEV__', false);
 });
 afterEach(() => jest.restoreAllMocks());
 
+test('a native domestic-channel mismatch cannot fail application construction', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  mockNative.getDomesticStore.mockImplementationOnce(() => {
+    throw new Error('Channel mismatch');
+  });
+  const updates = create();
+  await expect(updates.check()).resolves.toEqual({
+    status: 'unavailable',
+    reason: 'nativeUnavailable',
+  });
+  expect(mockCheckApk).not.toHaveBeenCalled();
+  expect(mockCheckNativeDomestic).not.toHaveBeenCalled();
+  await updates.dispose();
+});
+
+test('domestic distribution uses GitCode when no client query exists and only updates through the store', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const updates = create();
+  const result = await updates.check();
+  expect(result).toEqual({
+    status: 'available',
+    channel: 'domestic-stores',
+    store: 'oppo',
+    id: 'domestic-stores:oppo:apk:1.10.0',
+    currentVersion: '1.9.0',
+    latestVersion: '1.10.0',
+    notes: null,
+    notesSource: 'gitcode',
+  });
+  expect(result).not.toHaveProperty('downloadUrl');
+  expect(result).not.toHaveProperty('checksumUrl');
+  expect(mockCheckApk).toHaveBeenCalledWith(
+    gitcodeApi,
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    'apk.release',
+  );
+  expect(mockCheckNativeDomestic).not.toHaveBeenCalled();
+  expect(mockDownload.download).not.toHaveBeenCalled();
+  expect(mockNative.openDomesticStore).not.toHaveBeenCalled();
+  await expect(updates.download(apk)).rejects.toThrow('disabled');
+  await expect(updates.install()).rejects.toThrow('disabled');
+  await expect(updates.requestInstallPermission()).rejects.toThrow('disabled');
+  if (result.status !== 'available') throw new Error('Expected store release');
+  await updates.openStore(result);
+  expect(mockNative.openDomesticStore).toHaveBeenCalledWith('oppo');
+  expect(Linking.openURL).not.toHaveBeenCalled();
+});
+
+test('OPPO preserves the GitHub notes and their source when GitCode is rate limited', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const notes = '- GitHub release notes';
+  mockCheckApk.mockRejectedValueOnce(rateLimit('120')).mockResolvedValueOnce({
+    data: { ...githubMetadata, body: `# Release\n\n${notes}` },
+  });
+  const updates = create();
+  const result = await updates.check();
+
+  expect(result).toEqual({
+    status: 'available',
+    channel: 'domestic-stores',
+    store: 'oppo',
+    id: 'domestic-stores:oppo:apk:1.10.0',
+    currentVersion: '1.9.0',
+    latestVersion: '1.10.0',
+    notes,
+    notesSource: 'github',
+  });
+  if (result.status !== 'available') throw new Error('Expected store release');
+  await expect(updates.releaseNotes(result, 'en')).resolves.toBe(notes);
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([gitcodeApi, githubApi]);
+});
+
+test.each([
+  ['1.10.0', gitcodeMetadata, { status: 'upToDate', currentVersion: '1.10.0' }],
+  ['1.9.0', { ...gitcodeMetadata, assets: [] }, { status: 'unavailable', reason: 'noRelease' }],
+] as const)(
+  'OPPO preserves the non-update result for installed version %s',
+  async (version, metadata, result) => {
+    jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+    jest.replaceProperty(Application, 'nativeApplicationVersion', version);
+    mockCheckApk.mockResolvedValueOnce({ data: metadata });
+    await expect(create().check()).resolves.toEqual(result);
+    expect(mockNative.openDomesticStore).not.toHaveBeenCalled();
+  },
+);
+
+test('a failed query does not claim an update or open the store', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  mockCheckApk.mockRejectedValueOnce(new Error('Offline'));
+  await expect(create().check()).rejects.toThrow('Offline');
+  expect(mockNative.openDomesticStore).not.toHaveBeenCalled();
+});
+
+test('a store action must match the module’s resolved store', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const updates = create();
+  const result = await updates.check();
+  if (result.status !== 'available' || result.channel !== 'domestic-stores')
+    throw new Error('Expected domestic store release');
+  await expect(updates.openStore({ ...result, store: 'vivo' })).rejects.toThrow('unavailable');
+  expect(mockNative.openDomesticStore).not.toHaveBeenCalled();
+});
+
 test('checks the installed version, forwards cancellation, and never downloads on discovery', async () => {
   const signal = new AbortController().signal;
   await expect(create().check(signal)).resolves.toEqual({ status: 'available', ...apk });
-  expect(mockCheckApk).toHaveBeenCalledWith('1.9.0', signal);
+  expect(mockCheckApk).toHaveBeenCalledWith(
+    gitcodeApi,
+    expect.objectContaining({ signal }),
+    'apk.release',
+  );
   expect(mockDownload.clearObsoleteFailure).toHaveBeenCalledWith(apk.id);
   expect(mockDownload.download).not.toHaveBeenCalled();
   expect(Linking.openURL).not.toHaveBeenCalled();
 });
 
+test.each([
+  ['GLOBAL', githubApi],
+  ['CN', gitcodeApi],
+  [null, gitcodeApi],
+] as const)('region %s selects %s for APK updates', async (region, source) => {
+  mockGetRegion.mockResolvedValue(region);
+  await create().check();
+  expect(mockCheckApk.mock.calls[0]?.[0]).toBe(source);
+});
+
+test('App Store lookup uses the current storefront even on a CN network', async () => {
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  jest.replaceProperty(runningUpdate, 'channel', 'production-ios');
+  mockGetStorefrontCountry.mockResolvedValue('JP');
+  mockCheckAppStore.mockResolvedValue({ status: 'upToDate', currentVersion: '1.9.0' });
+  await create().check();
+  expect(mockGetRegion).not.toHaveBeenCalled();
+  expect(mockCheckAppStore).toHaveBeenCalledWith('com.example.app', '1.9.0', 'JP', undefined);
+});
+
+test('a missing storefront does not guess a country or query Apple', async () => {
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  jest.replaceProperty(runningUpdate, 'channel', 'production-ios');
+  await expect(create().check()).resolves.toEqual({
+    status: 'unavailable',
+    reason: 'storefrontUnavailable',
+  });
+  expect(mockCheckAppStore).not.toHaveBeenCalled();
+  expect(mockGetRegion).not.toHaveBeenCalled();
+});
+
+test('cancelling while region is being resolved prevents update discovery', async () => {
+  const controller = new AbortController();
+  mockGetRegion.mockImplementationOnce(async () => {
+    controller.abort();
+    return 'CN';
+  });
+  await expect(create().check(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(mockCheckApk).not.toHaveBeenCalled();
+});
+
 test('only successful discovery can clear a withdrawn package failure', async () => {
+  const now = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
   const updates = create();
   mockCheckApk.mockRejectedValueOnce(new Error('Offline'));
   await expect(updates.check()).rejects.toThrow('Offline');
   expect(mockDownload.clearObsoleteFailure).not.toHaveBeenCalled();
 
   const controller = new AbortController();
+  clock.mockReturnValue(now + 15 * 60 * 1000);
   mockCheckApk.mockImplementationOnce(async () => {
     controller.abort();
-    return { status: 'available', ...apk };
+    return { data: gitcodeMetadata };
   });
   await expect(updates.check(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   expect(mockDownload.clearObsoleteFailure).not.toHaveBeenCalled();
 
-  mockCheckApk.mockResolvedValueOnce({ status: 'unavailable', reason: 'noRelease' });
+  mockCheckApk.mockResolvedValueOnce({ data: { ...gitcodeMetadata, assets: [] } });
   await expect(updates.check()).resolves.toEqual({ status: 'unavailable', reason: 'noRelease' });
   expect(mockDownload.clearObsoleteFailure).toHaveBeenCalledWith(null);
 });
@@ -174,6 +384,7 @@ test('Play uses build numbers and does not infer a version name', async () => {
 });
 
 test('iOS reads published store metadata and cannot invoke APK operations', async () => {
+  mockGetStorefrontCountry.mockResolvedValue('CN');
   jest.replaceProperty(Platform, 'OS', 'ios');
   jest.replaceProperty(runningUpdate, 'channel', 'production-ios');
   mockCheckAppStore.mockResolvedValue({ status: 'upToDate', currentVersion: '1.9.0' });
@@ -224,11 +435,288 @@ test('an evicted or incompatible APK leaves readiness so the user can download a
 test('a cached store result can still open after backend recreation, but cannot redirect elsewhere', async () => {
   jest.replaceProperty(runningUpdate, 'channel', 'production-google-play');
   const result = await create().check();
-  if (result.status !== 'available' || result.channel === 'apk')
-    throw new Error('Expected store release');
+  if (result.status !== 'available' || result.channel !== 'google-play')
+    throw new Error('Expected Google Play release');
   const recreated = create();
   await recreated.openStore(result);
   await expect(
     recreated.openStore({ ...result, storeUrl: 'https://example.com/app.apk' }),
   ).rejects.toThrow('Invalid');
+});
+
+test.each(['honor', 'xiaomi', 'vivo'] as const)(
+  '%s uses its native query rather than GitCode',
+  async (store) => {
+    jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+    mockNative.getDomesticStore.mockReturnValue(store);
+    await expect(create().check()).resolves.toEqual({
+      status: 'upToDate',
+      currentVersion: '1.9.0',
+    });
+    expect(mockCheckNativeDomestic).toHaveBeenCalledWith(
+      store,
+      'com.example.app',
+      '1.9.0',
+      19,
+      expect.any(AbortSignal),
+    );
+    expect(mockCheckApk).not.toHaveBeenCalled();
+  },
+);
+
+test('checks and actions retain the single store resolved when the module is created', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const updates = create();
+  mockNative.getDomesticStore.mockReturnValue('vivo');
+  const result = await updates.check();
+  expect(result).toMatchObject({ status: 'available', store: 'oppo' });
+  await updates.check();
+  if (result.status !== 'available') throw new Error('Expected store release');
+  await updates.openStore(result);
+  expect(mockNative.getDomesticStore).toHaveBeenCalledTimes(1);
+  expect(mockCheckNativeDomestic).not.toHaveBeenCalled();
+  expect(mockNative.openDomesticStore).toHaveBeenCalledWith('oppo');
+});
+
+test('disposing cancels an in-flight GitCode fallback query', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const updates = create();
+  mockCheckApk.mockImplementationOnce(async (_baseUrl, { signal }: { signal: AbortSignal }) => {
+    await updates.dispose();
+    signal.throwIfAborted();
+  });
+  await expect(updates.check()).rejects.toMatchObject({ name: 'AbortError' });
+  expect(mockNative.openDomesticStore).not.toHaveBeenCalled();
+});
+
+test.each([
+  new HttpError('Service unavailable', { kind: 'http', status: 503 }),
+  new HttpError('Offline', { kind: 'network' }),
+])('cools down failed APK checks and recovers when the deadline expires: %s', async (error) => {
+  const now = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const updates = create();
+  mockCheckApk.mockRejectedValueOnce(error);
+  await expect(updates.check()).rejects.toBe(error);
+  for (let count = 0; count < 3; count++) await expect(updates.check()).rejects.toBe(error);
+  expect(mockCheckApk).toHaveBeenCalledTimes(1);
+  clock.mockReturnValue(now + 15 * 60 * 1000);
+  await expect(updates.check()).resolves.toMatchObject({ status: 'available' });
+  expect(mockCheckApk).toHaveBeenCalledTimes(2);
+  await updates.dispose();
+});
+
+test('does not cool down a check cancelled by its caller', async () => {
+  const updates = create();
+  const controller = new AbortController();
+  mockCheckApk.mockImplementationOnce(async () => {
+    controller.abort();
+    controller.signal.throwIfAborted();
+  });
+  await expect(updates.check(controller.signal)).rejects.toThrow();
+  await expect(updates.check()).resolves.toMatchObject({ status: 'available' });
+  expect(mockCheckApk).toHaveBeenCalledTimes(2);
+  await updates.dispose();
+});
+
+test('applies the same release failure cooldown to OPPO GitCode checks', async () => {
+  jest.replaceProperty(runningUpdate, 'channel', 'production-domestic-stores');
+  const updates = create();
+  const error = new HttpError('Offline', { kind: 'network' });
+  mockCheckApk.mockRejectedValueOnce(error);
+  await expect(updates.check()).rejects.toBe(error);
+  await expect(updates.check()).rejects.toBe(error);
+  expect(mockCheckApk).toHaveBeenCalledTimes(1);
+  await updates.dispose();
+});
+
+test('allows manual forced checks to bypass failure cooldown and isolates cooldown per source', async () => {
+  const now = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  let region: NetworkRegion = 'CN';
+  mockGetRegion.mockImplementation(async () => region);
+  const updates = create();
+  const error = new HttpError('Offline', { kind: 'network' });
+  mockCheckApk.mockRejectedValueOnce(error);
+
+  await expect(updates.check()).rejects.toBe(error);
+  expect(mockCheckApk.mock.calls[0]?.[0]).toBe(gitcodeApi);
+
+  // Passive retry for the same source stays in cooldown, while switching region tries github.
+  await expect(updates.check()).rejects.toBe(error);
+  expect(mockCheckApk).toHaveBeenCalledTimes(1);
+  region = 'GLOBAL';
+  await expect(updates.check()).resolves.toMatchObject({ status: 'available' });
+  expect(mockCheckApk).toHaveBeenCalledTimes(2);
+  expect(mockCheckApk.mock.calls[1]?.[0]).toBe(githubApi);
+
+  // Switching back to CN recovers immediately when triggered manually with { force: true }.
+  region = 'CN';
+  await expect(updates.check()).rejects.toBe(error);
+  await expect(updates.check(undefined, { force: true })).resolves.toMatchObject({
+    status: 'available',
+  });
+  expect(mockCheckApk).toHaveBeenCalledTimes(3);
+  clock.mockRestore();
+  await updates.dispose();
+});
+
+test.each([
+  ['delta-seconds', '120', 120_000],
+  ['HTTP-date', 'Thu, 01 Jan 2026 00:30:00 GMT', 30 * 60_000],
+  ['an excessive delay', '999999', 60 * 60_000],
+] as const)(
+  'honors Retry-After for %s even for forced checks',
+  async (_format, retryAfter, delay) => {
+    const now = Date.UTC(2026, 0, 1);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const updates = create();
+    const error = rateLimit(retryAfter);
+    mockCheckApk.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+
+    await expect(updates.check()).rejects.toBe(error);
+    clock.mockReturnValue(now + delay - 1);
+    await expect(updates.check()).rejects.toBe(error);
+    await expect(updates.check(undefined, { force: true })).rejects.toBe(error);
+    expect(mockCheckApk).toHaveBeenCalledTimes(2);
+
+    clock.mockReturnValue(now + delay);
+    await expect(updates.check()).resolves.toMatchObject({ status: 'available' });
+    expect(mockCheckApk).toHaveBeenCalledTimes(3);
+    await updates.dispose();
+  },
+);
+
+test.each(['invalid', '-1', '1.5', '2099-01-01T00:00:00Z'])(
+  'treats malformed Retry-After %s as local cooldown',
+  async (retryAfter) => {
+    const updates = create();
+    const error = rateLimit(retryAfter);
+    mockCheckApk.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+
+    await expect(updates.check()).rejects.toBe(error);
+    await expect(updates.check()).rejects.toBe(error);
+    expect(mockCheckApk).toHaveBeenCalledTimes(2);
+    await expect(updates.check(undefined, { force: true })).resolves.toMatchObject({
+      status: 'available',
+    });
+    expect(mockCheckApk).toHaveBeenCalledTimes(3);
+    await updates.dispose();
+  },
+);
+
+test.each(['0', 'Wed, 31 Dec 2025 23:59:59 GMT'])(
+  'retries immediately when Retry-After %s has already elapsed',
+  async (retryAfter) => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 0, 1));
+    const updates = create();
+    const error = rateLimit(retryAfter);
+    mockCheckApk.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+
+    await expect(updates.check()).rejects.toMatchObject({ status: 429 });
+    await expect(updates.check()).resolves.toMatchObject({ status: 'available' });
+    expect(mockCheckApk).toHaveBeenCalledTimes(3);
+    await updates.dispose();
+  },
+);
+
+test('a concurrent check completing later cannot clear an active server deadline', async () => {
+  jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 0, 1));
+  const updates = create();
+  const error = rateLimit('120');
+  let finishCheck!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finishCheck = resolve;
+  });
+  mockCheckApk
+    .mockImplementationOnce(async () => {
+      await pending;
+      return { data: gitcodeMetadata };
+    })
+    .mockRejectedValueOnce(error)
+    .mockRejectedValueOnce(error);
+
+  const first = updates.check();
+  await expect(updates.check()).rejects.toBe(error);
+  finishCheck();
+  await expect(first).resolves.toMatchObject({ status: 'available' });
+
+  await expect(updates.check(undefined, { force: true })).rejects.toBe(error);
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([gitcodeApi, gitcodeApi, githubApi]);
+  await updates.dispose();
+});
+
+test('retries the 60-second alternate after its deadline while the primary is still rate limited', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const primaryError = rateLimit('120');
+  mockCheckApk.mockRejectedValueOnce(primaryError).mockRejectedValueOnce(rateLimit('60'));
+  const updates = create();
+
+  await expect(updates.check()).rejects.toBe(primaryError);
+  clock.mockReturnValue(now + 59_000);
+  await expect(updates.check(undefined, { force: true })).rejects.toBe(primaryError);
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([gitcodeApi, githubApi]);
+
+  clock.mockReturnValue(now + 61_000);
+  await expect(updates.check(undefined, { force: true })).resolves.toEqual({
+    status: 'available',
+    ...githubApk,
+  });
+  clock.mockReturnValue(now + 119_999);
+  await expect(updates.check()).resolves.toEqual({ status: 'available', ...githubApk });
+  clock.mockReturnValue(now + 120_000);
+  await expect(updates.check()).resolves.toEqual({ status: 'available', ...apk });
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([
+    gitcodeApi,
+    githubApi,
+    githubApi,
+    githubApi,
+    gitcodeApi,
+  ]);
+});
+
+test('keeps the primary server deadline when the alternate fails with a 503', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const unavailable = new HttpError('Service unavailable', { kind: 'http', status: 503 });
+  mockCheckApk.mockRejectedValueOnce(rateLimit('120')).mockRejectedValueOnce(unavailable);
+  const updates = create();
+
+  await expect(updates.check()).rejects.toBe(unavailable);
+  clock.mockReturnValue(now + 61_000);
+  await expect(updates.check()).rejects.toBe(unavailable);
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([gitcodeApi, githubApi]);
+  await expect(updates.check(undefined, { force: true })).resolves.toEqual({
+    status: 'available',
+    ...githubApk,
+  });
+  clock.mockReturnValue(now + 120_000);
+  await expect(updates.check()).resolves.toEqual({ status: 'available', ...apk });
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([
+    gitcodeApi,
+    githubApi,
+    githubApi,
+    gitcodeApi,
+  ]);
+});
+
+test('skips the alternate if the primary returns another 429 before the alternate deadline', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const alternateError = rateLimit('120');
+  mockCheckApk
+    .mockRejectedValueOnce(rateLimit('60'))
+    .mockRejectedValueOnce(alternateError)
+    .mockRejectedValueOnce(rateLimit('80'));
+  const updates = create();
+
+  await expect(updates.check()).rejects.toBe(alternateError);
+  clock.mockReturnValue(now + 61_000);
+  await expect(updates.check(undefined, { force: true })).rejects.toMatchObject({ status: 429 });
+  expect(mockCheckApk.mock.calls.map(([url]) => url)).toEqual([gitcodeApi, githubApi, gitcodeApi]);
+
+  clock.mockReturnValue(now + 120_000);
+  await expect(updates.check()).resolves.toEqual({ status: 'available', ...githubApk });
+  expect(mockCheckApk.mock.calls[3]?.[0]).toBe(githubApi);
 });

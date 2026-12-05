@@ -14,21 +14,43 @@ import {
   useModelPickerData,
   useModelSettingSelections,
 } from '@/frontend/components/ModelPicker';
+import { PolicyGroup, PolicySelectItem, withResourcePolicy } from '@/frontend/components/Policy';
 import { usePreference } from '@/frontend/data/hooks';
+import { capabilityPolicy } from '@/shared/data/managedPolicy';
 import type { UniqueModelId } from '@/shared/data/types/model';
 
 import { SettingsScrollPage } from '../components/SettingsScrollPage';
 
-// 快速模型暂无功能接入，暂时隐藏设置入口，待功能接通后恢复。
-const VISIBLE_MODEL_SETTING_KINDS = MODEL_SETTING_KINDS.filter(
-  (kind) => kind !== 'fast' && kind !== 'naming',
-);
+const VISIBLE_MODEL_SETTING_KINDS = MODEL_SETTING_KINDS.filter((kind) => kind !== 'naming');
 
 function isNamingModelVisible(item: ModelPickerModelItem): boolean {
   return !item.provider.authMethods?.includes('external-cli');
 }
 
-export default function ModelSettingsScreen() {
+export function useModelSettingsSelectedModels(
+  selections: ReturnType<typeof useModelSettingSelections>['selections'],
+) {
+  const { getModelItem: getImageModel } = useModelPickerData({ modelType: 'image' });
+  const { getModelItem: getAgentTextModel } = useModelPickerData({
+    modelType: 'text',
+    cloudUse: 'agent',
+  });
+  const { getModelItem: getGeneralTextModel } = useModelPickerData({
+    modelType: 'text',
+    cloudUse: 'general',
+  });
+  return useMemo(
+    () => ({
+      default: getAgentTextModel(selections.default),
+      translate: getGeneralTextModel(selections.translate),
+      painting: getImageModel(selections.painting),
+      naming: getGeneralTextModel(selections.naming),
+    }),
+    [getAgentTextModel, getGeneralTextModel, getImageModel, selections],
+  );
+}
+
+function ModelSettingsView() {
   const { t } = useTranslation();
   const { toast } = useToast();
   const { saveSelections, selections } = useModelSettingSelections();
@@ -36,8 +58,7 @@ export default function ModelSettingsScreen() {
   const openProviderSetup = useOpenProviderSetup();
   const [isSaving, setIsSaving] = useState(false);
   const [isNamingSaving, setIsNamingSaving] = useState(false);
-  const imageModelPickerData = useModelPickerData({ modelType: 'image' });
-  const textModelPickerData = useModelPickerData({ modelType: 'text' });
+  const selectedModels = useModelSettingsSelectedModels(selections);
   const [activeKind, setActiveKind] = useState<ModelSettingKind>();
   const closeModelPicker = useCallback(() => setActiveKind(undefined), []);
   const handleAddProvider = useCallback(() => {
@@ -84,26 +105,26 @@ export default function ModelSettingsScreen() {
   const items = useMemo(
     () =>
       VISIBLE_MODEL_SETTING_KINDS.map((kind: ModelSettingKind) => {
-        const item =
-          kind === 'painting'
-            ? imageModelPickerData.getModelItem(selections[kind])
-            : textModelPickerData.getModelItem(selections[kind]);
+        const item = selectedModels[kind];
 
         return {
           key: kind,
           disabled: isSaving,
+          empty: !selections[kind],
           label: t(MODEL_SETTING_KIND_TITLE_KEYS[kind]),
           onPress: () => setActiveKind(kind),
-          value: item?.model.name ?? t('settings.select.placeholder'),
+          value:
+            item?.model.name ??
+            t(selections[kind] ? 'settings.model.unavailable' : 'settings.select.placeholder'),
           valueLeading: item ? (
             <ModelAvatar model={item.model} provider={item.provider} />
           ) : undefined,
         };
       }),
-    [imageModelPickerData, isSaving, selections, t, textModelPickerData],
+    [isSaving, selectedModels, selections, t],
   );
   const selectedModelId = activeKind ? selections[activeKind] : null;
-  const namingModelItem = textModelPickerData.getModelItem(selections.naming);
+  const namingModelItem = selectedModels.naming;
 
   return (
     <>
@@ -111,46 +132,52 @@ export default function ModelSettingsScreen() {
         contentClassName="gap-6"
         headerProps={{ title: t('settings.pages.model.title') }}
       >
-        <Section>
-          {items.map(({ key, ...item }) => (
-            <Section.SelectItem key={key} {...item} />
-          ))}
-        </Section>
-        <Section>
-          <Section.SwitchItem
-            disabled={isNamingSaving || isSaving}
-            label={t('settings.model.naming.enabled')}
-            onValueChange={(value) => {
-              void changeNamingEnabled(value);
-            }}
-            testID="settings-session-naming"
-            value={isNamingEnabled}
-          />
-          <Section.SelectItem
-            disabled={!isNamingEnabled || isNamingSaving || isSaving}
-            label={t('settings.model.naming.title')}
-            onPress={() => setActiveKind('naming')}
-            testID="settings-session-naming-model"
-            value={namingModelItem?.model.name ?? t('settings.model.naming.useDefault')}
-            valueLeading={
-              namingModelItem ? (
-                <ModelAvatar model={namingModelItem.model} provider={namingModelItem.provider} />
-              ) : undefined
-            }
-          />
-          {selections.naming !== null ? (
-            <Section.Item
-              disabled={!isNamingEnabled || isNamingSaving || isSaving}
-              label={t('settings.model.naming.useDefault')}
-              onPress={() => saveModelSelection('naming', null)}
-              testID="settings-session-naming-use-default"
+        <PolicyGroup contentClassName="gap-6">
+          <Section>
+            {items.map(({ key, ...item }) => (
+              <PolicySelectItem field="defaultModel" key={key} {...item} />
+            ))}
+          </Section>
+          <Section>
+            <Section.SwitchItem
+              locked={false}
+              disabled={isNamingSaving || isSaving}
+              label={t('settings.model.naming.enabled')}
+              onValueChange={(value) => {
+                void changeNamingEnabled(value);
+              }}
+              testID="settings-session-naming"
+              value={isNamingEnabled}
             />
-          ) : null}
-        </Section>
+            <PolicySelectItem
+              field="defaultModel"
+              disabled={!isNamingEnabled || isNamingSaving || isSaving}
+              label={t('settings.model.naming.title')}
+              onPress={() => setActiveKind('naming')}
+              testID="settings-session-naming-model"
+              value={namingModelItem?.model.name ?? t('settings.model.naming.useDefault')}
+              valueLeading={
+                namingModelItem ? (
+                  <ModelAvatar model={namingModelItem.model} provider={namingModelItem.provider} />
+                ) : undefined
+              }
+            />
+            {selections.naming !== null ? (
+              <Section.Item
+                disabled={!isNamingEnabled || isNamingSaving || isSaving}
+                label={t('settings.model.naming.useDefault')}
+                onPress={() => saveModelSelection('naming', null)}
+                testID="settings-session-naming-use-default"
+              />
+            ) : null}
+          </Section>
+        </PolicyGroup>
       </SettingsScrollPage>
       {activeKind ? (
         <ModelPickerDrawer
+          cloudUse={activeKind === 'default' ? 'agent' : 'general'}
           isModelVisible={activeKind === 'naming' ? isNamingModelVisible : undefined}
+          loginReturnTo="/settings/model"
           modelType={activeKind === 'painting' ? 'image' : 'text'}
           open
           onAddProvider={handleAddProvider}
@@ -163,3 +190,6 @@ export default function ModelSettingsScreen() {
     </>
   );
 }
+
+/** Enterprise sync writes these preferences; the organization owns the choice. */
+export default withResourcePolicy(ModelSettingsView, () => capabilityPolicy('modelSettings'));

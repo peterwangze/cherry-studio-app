@@ -2,15 +2,18 @@ import PlusIcon from '@cherrystudio/app-icons/icons/plus';
 import RefreshCwIcon from '@cherrystudio/app-icons/icons/refresh-cw';
 import { ContentState, Section, useToast } from '@cherrystudio/ui/components';
 import { Redirect, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
-import { useCallback, useEffect, useEffectEvent, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Text, View } from 'react-native';
 
 import { RouteHeader, type HeaderToolbarAction } from '@/frontend/appShell/header';
 import { InlineSearch, useInlineSearch } from '@/frontend/components/InlineSearch';
 import { ModelRegistryGate } from '@/frontend/components/ModelRegistry';
+import { withCapability } from '@/frontend/components/Policy';
 import { SelectionToolbar } from '@/frontend/components/Selection';
-import { useBackendModule, useQuery } from '@/frontend/data';
+import { useQuery } from '@/frontend/data';
+import { useProviderRegistryRefresh } from '@/frontend/data/providers/useProviderRegistryRefresh';
+import { CLOUD_PROVIDER_ID } from '@/shared/contracts/cloud';
 import type { Model } from '@/shared/data/types/model';
 
 import { useProviderApiServiceSheetClose } from '../apiService';
@@ -29,6 +32,9 @@ import {
   hasMultipleProviderModelPurposes,
   type ProviderModelPurpose,
 } from '../models/utils/providerModelPurpose';
+import { CloudProviderDetail } from './components/CloudProviderDetail';
+import { DeepseekSafetySetting } from './components/DeepseekSafetySetting';
+import { ManagedProviderDetail } from './components/ManagedProviderDetail';
 import { ProviderDetailTabs } from './components/ProviderDetailTabs/ProviderDetailTabs';
 import type { ProviderDetailTab } from './components/ProviderDetailTabs/types';
 import { ProviderModelList } from './components/ProviderModelList';
@@ -43,11 +49,17 @@ export default function ProviderDetailSettingsScreen() {
   if (!providerId) {
     return <Redirect href="/settings/provider" />;
   }
+  if (providerId === CLOUD_PROVIDER_ID) return <CloudProviderDetail />;
 
-  return (
-    <ProviderDetailSettings key={providerId} providerId={providerId} providerName={providerName} />
-  );
+  return <ProviderDetail key={providerId} providerId={providerId} providerName={providerName} />;
 }
+
+/** Organization providers open read-only. */
+const ProviderDetail = withCapability(
+  'providerSettings',
+  ProviderDetailSettings,
+  ManagedProviderDetail,
+);
 
 function ProviderDetailSettings({
   providerId,
@@ -62,27 +74,11 @@ function ProviderDetailSettings({
   const { toast } = useToast();
   const { tab } = useLocalSearchParams<{ tab?: string }>();
   const activeTab: ProviderDetailTab = tab === 'models' ? 'models' : 'configuration';
-  const providers = useBackendModule('providers');
-  const notifyRegistryUpdated = useEffectEvent(() => {
+  useProviderRegistryRefresh(activeTab === 'models', () => {
     if (navigation.isFocused()) {
       toast.show({ label: t('models.registry.updated'), variant: 'success' });
     }
   });
-  useEffect(() => {
-    if (activeTab !== 'models') return;
-    let isActive = true;
-    // Opening a model list is the only catalog refresh after the first download. Offline or
-    // unchanged catalogs keep the saved snapshot, and a first download failing shows in the gate.
-    void providers
-      .applyRegistryUpdate()
-      .then((result) => {
-        if (isActive && result.status === 'updated') notifyRegistryUpdated();
-      })
-      .catch(() => undefined);
-    return () => {
-      isActive = false;
-    };
-  }, [activeTab, providers]);
   const { isPreparing, openSetup } = useProviderSetup();
   const [modelPurpose, setModelPurpose] = useState<ProviderModelPurpose>('all');
   const { models, modelsQuery } = useProviderDetailSettings(providerId);
@@ -203,7 +199,24 @@ function ProviderDetailSettings({
     ],
   );
   if (providerQuery.isError) {
-    return <Redirect href="/settings/provider" />;
+    return (
+      <>
+        <RouteHeader
+          onBack={requestClose}
+          title={providerName ?? t('settings.provider.tabs.configuration')}
+        />
+        <View className="flex-1 justify-center px-6">
+          <ContentState.Error
+            description={t('settings.provider.detail.loadFailedDescription')}
+            primaryAction={{
+              children: t('common.retry'),
+              onPress: () => void providerQuery.refetch(),
+            }}
+            title={t('settings.provider.detail.loadFailed')}
+          />
+        </View>
+      </>
+    );
   }
 
   // Everything below renders the same tree whether or not the data has landed:
@@ -232,15 +245,18 @@ function ProviderDetailSettings({
       {activeTab === 'configuration' ? (
         <ProviderConfiguration
           footer={
-            <Section>
-              <Section.Item
-                destructive
-                disabled={isDeleting || configuration.value?.isBusy}
-                label={t('settings.provider.deleteProvider')}
-                onPress={handleDelete}
-                showChevron={false}
-              />
-            </Section>
+            <>
+              {provider?.id === 'deepseek' ? <DeepseekSafetySetting /> : null}
+              <Section>
+                <Section.Item
+                  destructive
+                  disabled={isDeleting || configuration.value?.isBusy}
+                  label={t('settings.provider.deleteProvider')}
+                  onPress={handleDelete}
+                  showChevron={false}
+                />
+              </Section>
+            </>
           }
           testID="provider-configuration"
           value={configuration.value}
@@ -293,7 +309,9 @@ function ProviderDetailSettings({
                 isEndpointSelectionDisabled={management.isDeleting}
                 isFiltered={isModelListFiltered}
                 isLoading={allProviderModelsQuery.isPending}
-                models={listedModels}
+                isSearchActive={isModelSearchActive}
+                models={allProviderModels}
+                visibleModels={listedModels}
                 onAddModelManually={openModelAddSettings}
                 onPullModels={startModelSync}
                 provider={provider}

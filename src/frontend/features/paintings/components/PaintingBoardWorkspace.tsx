@@ -1,16 +1,16 @@
 import {
   Composer,
+  ContentState,
   getComposerKeyboardStickyOffset,
   ImageGenerationLoader,
   useAlert,
   useComposerExpansion,
   useToast,
 } from '@cherrystudio/ui/components';
-import { useQueryClient } from '@tanstack/react-query';
 import { Stack, useIsFocused } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import Animated, {
   useAnimatedStyle,
@@ -26,6 +26,7 @@ import {
   useFeedbackSource,
   type FeedbackContextInput,
 } from '@/frontend/appShell/feedback';
+import { useShareFiles } from '@/frontend/appShell/sharing';
 import {
   ComposerDock,
   ComposerSessionProvider,
@@ -33,15 +34,19 @@ import {
   useComposerPresentationActions,
   useComposerSendError,
 } from '@/frontend/components/Composer';
+import { EmptyIllustration } from '@/frontend/components/EmptyIllustration';
 import { useModelPickerData } from '@/frontend/components/ModelPicker';
 import {
   PaintingInputProvider,
   type PaintingInputSubmission,
   PaintingWorkspaceInput,
+  usePaintingFocusReference,
 } from '@/frontend/components/PaintingInput';
 import { useMutation } from '@/frontend/data';
+import { usePaintingBoardUpdate } from '@/frontend/data/paintings/usePaintingBoardUpdate';
 import { paintingJobParamValues } from '@/frontend/data/paintings/usePaintingJobs';
 import { useDeletePaintings } from '@/frontend/data/paintings/usePaintings';
+import { useSharePaintingBoards } from '@/frontend/hooks/painting';
 import { AiFailureSnapshotSchema, type AiFailureSnapshot } from '@/shared/contracts/aiFailure';
 import { isUniqueModelId, parseUniqueModelId } from '@/shared/data/types/model';
 import { diagnosticIdentifier } from '@/shared/utils/diagnosticIdentifier';
@@ -54,7 +59,6 @@ import {
   usePaintingBoard,
 } from '../hooks/usePaintingBoard';
 import { retryableJobInput, usePaintingBoardGeneration } from '../hooks/usePaintingBoardGeneration';
-import { usePaintingFocusReference } from '../hooks/usePaintingFocusReference';
 import {
   paintingNodeChildren,
   paintingNodeId,
@@ -65,6 +69,7 @@ import { PaintingFocusCanvas } from './PaintingFocusCanvas';
 import { PaintingFocusChrome } from './PaintingFocusChrome';
 import { PaintingGenerationFailure } from './PaintingGenerationFailure';
 import { PaintingGenerationInfoSheet } from './PaintingGenerationInfoSheet';
+import { PaintingImageSelection } from './PaintingImageSelection';
 import { PaintingLineageStrip } from './PaintingLineageStrip';
 import { PaintingOverviewChrome } from './PaintingOverviewChrome';
 
@@ -88,7 +93,7 @@ export function PaintingBoardWorkspace({
   onReceipt: (paintingId: string | undefined) => void;
 }) {
   return (
-    <ComposerSessionProvider>
+    <ComposerSessionProvider retainEditing>
       <Composer.Expansion>
         {/* The board attaches the focused image itself; a sent image never lingers. */}
         <PaintingInputProvider adoptSubmittedReference={false}>
@@ -120,12 +125,19 @@ function PaintingBoardContent({
   const isScreenFocused = useIsFocused();
   const { alert } = useAlert();
   const { toast } = useToast();
-  const queryClient = useQueryClient();
   const insets = useSafeAreaInsets();
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const generation = usePaintingBoardGeneration(initialBoardId);
   const { boardId } = generation;
   const board = usePaintingBoard(boardId);
+  const boardSharing = useSharePaintingBoards();
+  const imageSharing = useShareFiles();
+  const [isSelectingImages, setIsSelectingImages] = useState(false);
+  const imageIds = board.paintings.flatMap((painting) => painting.files.output);
+  const openImageSelection = useCallback(() => {
+    Keyboard.dismiss();
+    setIsSelectingImages(true);
+  }, []);
   const deletePaintings = useDeletePaintings();
   const reportError = useComposerSendError({ sendFailedLabel: t('painting.input.generateFailed') });
   const { setDraft } = useComposerActions();
@@ -175,23 +187,8 @@ function PaintingBoardContent({
   const hasAnnotations = annotation.annotations.length > 0;
   const showBoardChrome = !isEditorPresented;
 
-  // Remember where the user was, so reopening the board lands there.
-  const { trigger: updateBoard } = useMutation('PATCH', '/painting-boards/:id', {
-    // The gallery orders boards by their latest change, and renames show there too.
-    refresh: ['/painting-boards'],
-    onSuccess: (updated) => {
-      queryClient.setQueryData([`/painting-boards/${updated.id}`], updated);
-    },
-  });
   const focusedPaintingId = focusedNode?.kind === 'painting' ? focusedNode.paintingId : undefined;
-  // Save each focus transition, including a return while the previous save is pending.
-  useEffect(() => {
-    if (!boardId || !focusedPaintingId) return;
-    void updateBoard({
-      body: { focusPaintingId: focusedPaintingId },
-      params: { id: boardId },
-    }).catch(() => undefined);
-  }, [boardId, focusedPaintingId, updateBoard]);
+  const updateBoard = usePaintingBoardUpdate(boardId, focusedPaintingId);
 
   const focusNode = useCallback((nodeId: string, nextImageIndex = 0) => {
     setFocus({ imageIndex: nextImageIndex, nodeId });
@@ -379,7 +376,19 @@ function PaintingBoardContent({
   );
 
   let canvas;
-  if (mode === 'overview' && boardId && board.isLoading) {
+  if (boardId && board.loadError && !board.board) {
+    canvas = (
+      <View className="flex-1 justify-center px-8 py-16">
+        <ContentState.Error
+          description={t('painting.board.unavailableDescription')}
+          primaryAction={{ children: t('common.retry'), onPress: board.refetch }}
+          prominence="prominent"
+          secondaryAction={{ children: t('common.back'), onPress: onClose }}
+          title={t('painting.board.unavailable')}
+        />
+      </View>
+    );
+  } else if (mode === 'overview' && boardId && board.isLoading) {
     // The canvas positions itself from the first layout it sees, so it waits for the board.
     canvas = <View className="flex-1" />;
   } else if (mode === 'overview' && boardId) {
@@ -405,6 +414,7 @@ function PaintingBoardContent({
           canAnnotate={!previewNode && referenceImage !== null && !annotation.isSubmitting}
           imageCount={focusedNode?.images.length ?? 1}
           key={shownImage.uri}
+          mediaType={shownImage.mediaType}
           onAddAnnotation={annotation.addAnnotation}
           onRemoveAnnotation={annotation.removeAnnotation}
           onSelectAnnotation={annotation.selectAnnotation}
@@ -453,7 +463,9 @@ function PaintingBoardContent({
             key={focusedNode.id}
             message={focusedNode.status.job?.error?.message}
             onRetry={canRetry ? retryFocused : undefined}
-            onReport={() => void openFeedback(paintingFeedbackContext(focusedNode))}
+            onReport={(destination) =>
+              void openFeedback(paintingFeedbackContext(focusedNode), { destination })
+            }
             prompt={focusedPainting?.brief ?? focusedPainting?.prompt}
             status={focusedNode.status.reason}
             width={loaderWidth}
@@ -471,20 +483,19 @@ function PaintingBoardContent({
     );
   } else {
     canvas = (
-      <Pressable className="flex-1 items-center justify-center gap-2 px-8" onPress={dismissInput}>
-        <Text className="font-semibold text-2xl text-foreground">
-          {t('painting.workspace.emptyTitle')}
-        </Text>
-        <Text className="text-center text-muted-foreground text-sm">
-          {t('painting.workspace.emptyDescription')}
-        </Text>
+      <Pressable className="flex-1 justify-center px-8" onPress={dismissInput}>
+        <ContentState.Empty
+          icon={<EmptyIllustration scene="creation" />}
+          prominence="prominent"
+          title={t('painting.workspace.emptyTitle')}
+        />
       </Pressable>
     );
   }
 
   return (
     <View className="flex-1">
-      {showBoardChrome ? (
+      {showBoardChrome && !isSelectingImages ? (
         mode === 'overview' ? (
           <PaintingOverviewChrome
             nodeCount={board.graph.nodes.length}
@@ -492,10 +503,19 @@ function PaintingBoardContent({
             onDelete={confirmDeleteBoard}
             onRename={renameBoard}
             title={boardTitle}
+            onSelectImages={imageIds.length > 1 ? openImageSelection : undefined}
+            isSharing={boardSharing.isSharing}
+            onShare={
+              boardId && board.paintings.some((painting) => painting.files.output.length > 0)
+                ? () => void boardSharing.share([boardId])
+                : undefined
+            }
           />
         ) : (
           <PaintingFocusChrome
             boardTitle={boardTitle}
+            groupFileEntryIds={focusedNode?.painting?.files.output}
+            onSelectImages={imageIds.length > 1 ? openImageSelection : undefined}
             image={focusedNode?.status.kind === 'ready' ? focusedImage : undefined}
             onBack={onClose}
             onDelete={focusedPainting ? confirmDeleteNode : undefined}
@@ -505,16 +525,29 @@ function PaintingBoardContent({
         )
       ) : null}
       {/* iOS toolbar composition forces the native header visible while mounted. */}
-      <Stack.Screen options={{ headerShown: showBoardChrome }} />
+      <Stack.Screen options={{ headerShown: isSelectingImages || showBoardChrome }} />
+      {isSelectingImages ? (
+        <PaintingImageSelection
+          fileIds={imageIds}
+          initialId={mode === 'focus' ? focusedImage?.fileEntryId : undefined}
+          onClose={() => setIsSelectingImages(false)}
+          onShare={(ids) => {
+            setIsSelectingImages(false);
+            void imageSharing.share(ids);
+          }}
+        />
+      ) : null}
       <View
-        accessibilityElementsHidden={isEditorPresented}
+        accessibilityElementsHidden={isEditorPresented || isSelectingImages}
         className="absolute inset-0"
-        importantForAccessibility={isEditorPresented ? 'no-hide-descendants' : 'auto'}
-        pointerEvents={isEditorPresented ? 'none' : 'auto'}
+        importantForAccessibility={
+          isEditorPresented || isSelectingImages ? 'no-hide-descendants' : 'auto'
+        }
+        pointerEvents={isEditorPresented || isSelectingImages ? 'none' : 'auto'}
       >
         {canvas}
       </View>
-      {showBoardChrome && mode === 'focus' ? (
+      {showBoardChrome && !isSelectingImages && mode === 'focus' ? (
         <Animated.View
           className="absolute right-0 left-0 gap-2 px-4"
           pointerEvents="box-none"
@@ -556,31 +589,39 @@ function PaintingBoardContent({
           )}
         </Animated.View>
       ) : null}
-      <ComposerDock layoutMode="expandable" onHeightChange={(height) => dockHeight.set(height)}>
-        <PaintingWorkspaceInput
-          onCancel={handleCancel}
-          onGenerate={handleGenerate}
-          onRatioChange={prepareRatioChange}
-          painting={focusedPainting}
-          placeholder={
-            mode === 'overview'
-              ? referenceImage
-                ? t('painting.focus.editPlaceholder')
-                : t('painting.board.newRootPlaceholder')
-              : annotation.selectedId !== null
-                ? t('painting.editor.annotationPlaceholder', { number: annotation.selectedId })
-                : referenceImage
+      <View
+        accessibilityElementsHidden={isSelectingImages}
+        importantForAccessibility={isSelectingImages ? 'no-hide-descendants' : 'auto'}
+        pointerEvents={isSelectingImages ? 'none' : 'box-none'}
+        className="absolute inset-0"
+        style={{ opacity: isSelectingImages ? 0 : 1 }}
+      >
+        <ComposerDock layoutMode="expandable" onHeightChange={(height) => dockHeight.set(height)}>
+          <PaintingWorkspaceInput
+            onCancel={handleCancel}
+            onGenerate={handleGenerate}
+            onRatioChange={prepareRatioChange}
+            painting={focusedPainting}
+            placeholder={
+              mode === 'overview'
+                ? referenceImage
                   ? t('painting.focus.editPlaceholder')
-                  : undefined
-          }
-          preparePrompt={(text, images) =>
-            annotationKey && images.some((image) => image.fileEntryId === annotationKey)
-              ? annotation.preparePrompt(text)
-              : text
-          }
-          status={mode === 'focus' && isGenerating && !isAwaitingNode ? 'generating' : 'idle'}
-        />
-      </ComposerDock>
+                  : t('painting.board.newRootPlaceholder')
+                : annotation.selectedId !== null
+                  ? t('painting.editor.annotationPlaceholder', { number: annotation.selectedId })
+                  : referenceImage
+                    ? t('painting.focus.editPlaceholder')
+                    : undefined
+            }
+            preparePrompt={(text, images) =>
+              annotationKey && images.some((image) => image.fileEntryId === annotationKey)
+                ? annotation.preparePrompt(text)
+                : text
+            }
+            status={mode === 'focus' && isGenerating && !isAwaitingNode ? 'generating' : 'idle'}
+          />
+        </ComposerDock>
+      </View>
       {isInfoOpen && focusedPainting ? (
         <PaintingGenerationInfoSheet
           modelName={modelName}

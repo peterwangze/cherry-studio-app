@@ -1,6 +1,7 @@
 import {
   connectionMethods,
   pairingMethods,
+  p2pMethods,
   remoteAuthorizationSchema,
   remoteFailureSchema,
   remoteLimits,
@@ -40,6 +41,7 @@ type SendBudget = { readonly limit: number; readonly times: number[] };
 export const desktopMethods = {
   ...connectionMethods(remoteAuthorizationSchema),
   ...pairingMethods(remoteAuthorizationSchema),
+  ...p2pMethods,
   ...configurationMethods,
   ...agentMethods,
 };
@@ -83,8 +85,11 @@ export class DesktopSession {
   agentUploadsVersion?: number;
   agentUploadChecksum?: 'sha256';
   agentAttachmentSelections?: boolean;
+  agentSessionModelSelection?: boolean;
   agentMessageSummariesVersion?: number;
+  agentInteractionFormsVersion?: number;
   connectionEndpointsVersion?: number;
+  connectionP2PVersion?: number;
   static async connect(options: DesktopSessionOptions): Promise<DesktopSession> {
     let session: DesktopSession | undefined;
     try {
@@ -105,11 +110,14 @@ export class DesktopSession {
         options.signal,
       );
       session.agentFailureVersion = hello.agentFailureVersion;
+      session.agentSessionModelSelection = hello.agentSessionModelSelection;
       session.agentUploadsVersion = hello.agentUploadsVersion;
       session.agentUploadChecksum = hello.agentUploadChecksum;
       session.agentAttachmentSelections = hello.agentAttachmentSelections;
       session.agentMessageSummariesVersion = hello.agentMessageSummariesVersion;
+      session.agentInteractionFormsVersion = hello.agentInteractionFormsVersion;
       session.connectionEndpointsVersion = hello.connectionEndpointsVersion;
+      session.connectionP2PVersion = hello.connectionP2PVersion;
       options.signal.throwIfAborted();
       return session;
     } catch (error) {
@@ -220,6 +228,15 @@ export class DesktopSession {
         reason: 'UPGRADE_REQUIRED',
         message: 'Desktop does not support attachment drafts',
       });
+    if (
+      (method === 'agent.models.list' ||
+        (method === 'agent.sessions.create' && 'model' in params)) &&
+      !this.agentSessionModelSelection
+    )
+      throw new RemoteFailureError({
+        reason: 'UPGRADE_REQUIRED',
+        message: 'Desktop does not support session model selection',
+      });
     if (method.startsWith('agent.uploads.') && this.agentUploadsVersion !== 1)
       throw new RemoteFailureError({
         reason: 'UPGRADE_REQUIRED',
@@ -266,6 +283,11 @@ export class DesktopSession {
       if (error instanceof JSONRPCErrorException) {
         const failure = remoteFailureSchema.safeParse(error.data);
         if (failure.success) throw new RemoteFailureError(failure.data);
+        if (error.code === -32601 && method === 'agent.tasks.list')
+          throw new RemoteFailureError({
+            reason: 'UPGRADE_REQUIRED',
+            message: 'Desktop does not support the task catalog',
+          });
         // Without a verdict the outcome stays unknown; callers must not record it as rejected.
         if (error.code === LOCAL_ERROR_CODE && error.data === undefined)
           throw new RemoteTransportError(

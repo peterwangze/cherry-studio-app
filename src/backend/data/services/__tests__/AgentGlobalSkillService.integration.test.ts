@@ -103,6 +103,24 @@ describe('AgentGlobalSkillService', () => {
     expect(second.nextCursor).toBeUndefined();
   });
 
+  it('counts the complete library with the same literal search as list, including disabled and unbound entries', async () => {
+    expect(await service.countLibrary()).toBe(0);
+    const disabled = await install(record('brief', 'Weekly notes'));
+    await install(record('status', 'Weekly status with 100% coverage'));
+    await install({ ...record('legacy', 'Weekly notes'), source: 'builtin', sourceUrl: null });
+    sqlite.prepare('UPDATE agent_global_skill SET is_enabled = 0 WHERE id = ?').run(disabled.id);
+
+    expect(await service.countLibrary()).toBe(2);
+    expect(await service.countLibrary(' brief ')).toBe(1);
+    expect(await service.countLibrary('Weekly')).toBe(2);
+    expect(await service.countLibrary('%')).toBe(1);
+    expect(await service.countLibrary('missing')).toBe(0);
+    for (const search of ['brief', 'Weekly', '%', 'missing']) {
+      const page = await service.list({ scope: 'library', search });
+      expect(await service.countLibrary(search)).toBe(page.items.length);
+    }
+  });
+
   it('keeps legacy built-in packages outside user library, binding, and runtime scopes', async () => {
     const agent = await agentService.create({ name: 'Writer' });
     const internal = await install(
@@ -236,5 +254,33 @@ describe('AgentGlobalSkillService', () => {
     expect(await service.listStorageReferences()).toEqual([
       { folderName: 'first', contentHash: 'directory-sha256:v2' },
     ]);
+  });
+
+  it('supports Agents with non-v4 UUIDs while still rejecting non-UUID agentId values', async () => {
+    const agentId = '77ccd98a-be02-527c-9a41-866f76604a76';
+    sqlite
+      .prepare(
+        'INSERT INTO agent (id, name, order_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(agentId, 'UUIDv5 Agent', 'z0', 1, 1);
+    const skill = await install(record('brief'));
+
+    const beforeBind = await service.list({ scope: 'agent', agentId });
+    expect(beforeBind.items).toHaveLength(1);
+    expect(beforeBind.items[0]?.skill.id).toBe(skill.id);
+    expect(beforeBind.items[0]?.binding).toBeNull();
+
+    const replaced = await service.replaceBindings(agentId, {
+      updates: [{ skillId: skill.id, isEnabled: true }],
+    });
+    expect(replaced.items).toMatchObject([{ agentId, skillId: skill.id, isEnabled: true }]);
+
+    const listedBindings = await service.listBindings(agentId);
+    expect(listedBindings.items).toMatchObject([{ agentId, skillId: skill.id, isEnabled: true }]);
+
+    const composer = await service.list({ scope: 'composer', agentId });
+    expect(composer.items.map((item) => item.skill.id)).toEqual([skill.id]);
+
+    await expect(service.list({ scope: 'agent', agentId: 'not-a-uuid' })).rejects.toThrow();
   });
 });

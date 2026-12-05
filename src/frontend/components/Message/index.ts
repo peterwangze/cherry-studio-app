@@ -1,5 +1,7 @@
 export { MessageList } from './MessageList';
+export { useMessageListDisclosureToggle } from './list/MessageListDisclosureContext';
 export { MessageFailureReportProvider } from './parts/MessageFailureReportContext';
+export { MessageFileRendererProvider } from './parts/MessageFileRendererContext';
 export { MessagePartRenderer } from './parts/MessagePartRenderer';
 export {
   MessageSelectionActionProvider,
@@ -8,7 +10,20 @@ export {
 } from './parts/MessageSelectionActionContext';
 export { useMessageProcessTitle } from './parts/ProcessGroupPart';
 export { ToolGroupPart } from './parts/tools/ToolGroupPart';
+export { ReadOnlyToolContent } from './parts/tools/ReadOnlyToolContent';
 export { ToolRendererProvider } from './parts/tools/ToolRendererContext';
+export {
+  buildDesktopTaskPipViewModel,
+  isDesktopDispatchToolPart,
+  isToolMessagePart,
+  type DesktopTaskPipViewModel,
+} from './desktopTaskPip';
+export {
+  DESKTOP_TASK_PIP_STATUS_KEYS,
+  useDesktopTaskPipViews,
+  useLiveRemoteSessionPreview,
+  useRecoveredRemoteDispatch,
+} from './parts/tools/desktopTaskPipHooks';
 export type { ToolMessagePart } from './parts/tools/toolPartState';
 export {
   ToolInputPreviewProvider,
@@ -18,4 +33,9 @@ export { AssistantMessage } from './rows/AssistantMessage';
 export { UserMessage } from './rows/UserMessage';
 export { getBuiltInToolDisplay } from './parts/tools/builtInTool/builtInToolDisplay';
 export type { BuiltInToolDisplay } from './parts/tools/builtInTool/builtInToolDisplay.types';
-export type { MessageListItem, MessageListProps, MessageRenderer } from './types';
+export type {
+  MessageListHandle,
+  MessageListItem,
+  MessageListProps,
+  MessageRenderer,
+} from './types';

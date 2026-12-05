@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import type { Provider } from '@/shared/data/types/provider';
 
 import type { ProviderAccountsModule } from './providerAccounts';
@@ -18,13 +20,15 @@ export type ProviderRegistryUpdateEvent = {
 
 export type ProviderRegistryUpdateResult = { status: 'current' | 'updated' };
 
-export type ProviderConfigurationIssue =
-  | 'missing-oauth'
-  | 'missing-api-key'
-  | 'disabled-api-keys'
-  | 'invalid-service-account'
-  | 'invalid-endpoint'
-  | 'unsupported-auth';
+export const ProviderConfigurationIssueSchema = z.enum([
+  'missing-oauth',
+  'missing-api-key',
+  'disabled-api-keys',
+  'invalid-service-account',
+  'invalid-endpoint',
+  'unsupported-auth',
+]);
+export type ProviderConfigurationIssue = z.infer<typeof ProviderConfigurationIssueSchema>;
 
 export type ProviderSetupStatus = {
   provider: Provider;
@@ -41,7 +45,7 @@ export class ProviderSetupError extends Error {
 
 export interface ProvidersModule {
   readonly accounts: ProviderAccountsModule;
-  ensureRegistryReady(): Promise<void>;
+  ensureRegistryReady(options?: { force?: boolean }): Promise<void>;
   getSetupStatus(providerId: string): Promise<ProviderSetupStatus>;
   enable(providerId: string): Promise<Provider>;
   applyRegistryUpdate(): Promise<ProviderRegistryUpdateResult>;

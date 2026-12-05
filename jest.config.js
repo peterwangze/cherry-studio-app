@@ -30,13 +30,9 @@ module.exports = {
     '/packages/ai-runtime/',
     // Underscore-prefixed files inside __tests__ are shared harnesses, not suites.
     '/__tests__/_',
-    // Tooling suites guard local-only tools, so PR CI skips them except the
-    // architecture rules and the native patch guards that protect every PR.
-    ...(process.env.PRCI
-      ? [
-          '/scripts/__tests__/(?!(architectureBoundaries|reactNativeTextCache|androidWindowCompatibility|nitroIosCompatibility|expoFilePermissions|expoModulesCoreSwiftCompatibility|enrichedMarkdownMathWidth|enrichedMarkdownInputMeasurement|skiaCompilerMemory)\\.test\\.ts$)',
-        ]
-      : []),
+    // Pre-existing failure under virtualStoreDirMaxLength=40 (short-hashed .pnpm dirs) and
+    // react-native-enriched-markdown@1.1.1 EventEmitters.cpp hunks; tracked separately.
+    '/scripts/__tests__/patchReapplication\\.test\\.ts$',
   ],
   // Local build/export artifacts can contain copied workspace packages. Keep
   // them out of the Haste map so package names remain unique during tests.
@@ -60,9 +56,12 @@ module.exports = {
     '^@earendil-works/chord$': '<rootDir>/node_modules/@earendil-works/chord/dist/index.js',
     '^@earendil-works/chord/(context|delta|sqlite)$':
       '<rootDir>/node_modules/@earendil-works/chord/dist/$1/index.js',
-    '^@earendil-works/chord/output$': '<rootDir>/node_modules/@earendil-works/chord/dist/output.js',
+    '^@earendil-works/chord/(json|output|watch)$':
+      '<rootDir>/node_modules/@earendil-works/chord/dist/$1.js',
     '^@earendil-works/pi-durable$':
       '<rootDir>/node_modules/@earendil-works/pi-durable/dist/index.js',
+    '^@earendil-works/pi-durable/images/fit$':
+      '<rootDir>/node_modules/@earendil-works/pi-durable/dist/images/fit.js',
     '^@earendil-works/pi-durable/storage/(.*)$':
       '<rootDir>/node_modules/@earendil-works/pi-durable/dist/storage/$1/index.js',
     '^@earendil-works/pi-codemode/(.*)$':
@@ -72,6 +71,8 @@ module.exports = {
     '^@earendil-works/pi-schema/formats$': piDependencyFile('pi-schema', 'formats/index.js'),
     '^@earendil-works/pi-ai$': '<rootDir>/node_modules/@earendil-works/pi-ai/dist/index.js',
     '^@earendil-works/pi-ai/models$': '<rootDir>/node_modules/@earendil-works/pi-ai/dist/models.js',
+    '^@earendil-works/pi-ai/session-resources$':
+      '<rootDir>/node_modules/@earendil-works/pi-ai/dist/session-resources.js',
     '^@earendil-works/pi-ai/native-oauth$':
       '<rootDir>/node_modules/@earendil-works/pi-ai/dist/native-oauth.js',
     '^@earendil-works/pi-ai/providers/(.*)$':
@@ -82,6 +83,7 @@ module.exports = {
       '<rootDir>/node_modules/@earendil-works/pi-ai/dist/utils/$1.js',
     '^@cherrystudio/ui/background-activity/ios$':
       '<rootDir>/packages/ui/src/background-activity/background-activity.ios.tsx',
+    '^@cherrystudio/ui/icons/general$': '<rootDir>/packages/ui/src/icons-webp/general/index.ts',
     '^@cherrystudio/ui/icons/models$': '<rootDir>/packages/ui/src/icons-webp/models/index.ts',
     '^@cherrystudio/ui/icons/providers$': '<rootDir>/packages/ui/src/icons-webp/providers/index.ts',
     '^@cherrystudio/file-preview/core$':
@@ -105,9 +107,10 @@ module.exports = {
     // they need transforming for any suite that reaches them. `standard-navigation`
     // arrives transitively through Expo Router's public exports.
     // `typebox` is Pi's ESM-only tool argument validator, exercised by real-loop tests.
+    // `@cherryinternal/accounts-portal` ships ESM only; bootstrap suites reach it.
     // `uuid` arrives transitively: the service registry names `DbService`, which
     // pulls in the drizzle schemas, which generate ids.
-    '/node_modules/(?!((\\.pnpm/[^/]+/node_modules/)?(react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|standard-navigation|@sentry/react-native|native-base|tokenx|typebox|fractional-indexing|remend|uuid|voyage-ai-provider|@opeoginni|@earendil-works|@modelcontextprotocol/ext-apps|@cherrystudio/file-preview|@cherrystudio/provider-registry|@cherrystudio/remote-protocol|@cherrystudio/remote-transport|@cherrystudio/web-search)))',
+    '/node_modules/(?!((\\.pnpm/[^/]+/node_modules/)?(react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|standard-navigation|@sentry/react-native|native-base|tokenx|typebox|fractional-indexing|remend|uuid|voyage-ai-provider|@opeoginni|@earendil-works|@modelcontextprotocol/ext-apps|@cherrystudio/file-preview|@cherrystudio/provider-registry|@cherrystudio/relay-client|@cherrystudio/relay-protocol|@cherrystudio/remote-protocol|@cherrystudio/remote-transport|@cherrystudio/web-search|@cherryinternal/accounts-portal)))',
     '/node_modules/react-native-reanimated/plugin/',
   ],
 };

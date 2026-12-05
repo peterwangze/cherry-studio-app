@@ -1,11 +1,46 @@
 import { formatApiHost, withoutTrailingApiVersion } from '@cherrystudio/ai-runtime/provider';
 import { ENDPOINT_TYPE } from '@cherrystudio/provider-registry';
-import type { CacheRetention, FetchFunction, ProviderHeaders } from '@earendil-works/pi-ai';
+import type {
+  AssistantMessageEvent,
+  CacheRetention,
+  FetchFunction,
+  Model as PiModel,
+  ProviderHeaders,
+} from '@earendil-works/pi-ai';
+import { lazyStream } from '@earendil-works/pi-ai/api/lazy';
+import type {
+  OpenAIResponsesOptions,
+  stream as streamOpenAIResponses,
+} from '@earendil-works/pi-ai/api/openai-responses';
+import { buildBaseOptions } from '@earendil-works/pi-ai/api/simple-options';
+import { clampThinkingLevel } from '@earendil-works/pi-ai/models';
 import { normalizeContext } from '@earendil-works/pi-ai/utils/transcript';
 
+import type { TraceSpan } from '@/backend/utils/diagnosticTrace';
+import {
+  diagnosticGatewayRequestId,
+  readGatewayRequestId,
+} from '@/shared/utils/providerDiagnostics';
+
+import {
+  applyPiContextCompatibility,
+  applyPiRequestCompatibility,
+  isPiGeminiChat,
+} from './piContextCompatibility';
 import { piModelPayloadAttributes } from './piModelDiagnostics';
 import type { PiStreamFn } from './piModelTypes';
-import { applyPiRequestParameters, type PiRequestParameters } from './piRequestParameters';
+import {
+  assertPiNonStreamingSupported,
+  createPiNonStreamingFetch,
+  PiNonStreamingUnsupportedError,
+} from './piNonStreamingFetch';
+import {
+  applyPiRequestParameters,
+  applyPiServiceTier,
+  type PiRequestParameters,
+} from './piRequestParameters';
+import { providerErrorEvent } from './piStreamEvents';
+import { sanitizePiToolSchemas } from './piToolSchema';
 import type { VertexAnthropicOptions } from './piVertexAnthropic';
 
 export type SupportedPiApi =
@@ -23,6 +58,7 @@ type PiApiAdapter = {
   authHeaderNames: readonly string[];
   formatBaseUrl(baseUrl: string, appendApiVersion?: boolean): string;
   loadStreamSimple(): Promise<PiStreamFn>;
+  loadResponsesStream?(): Promise<typeof streamOpenAIResponses>;
   supportsCustomFetch: boolean;
 };
 
@@ -53,7 +89,7 @@ const PI_API_ADAPTERS = {
     loadStreamSimple: async () =>
       (await import('@earendil-works/pi-ai/api/google-generative-ai'))
         .streamSimple as unknown as PiStreamFn,
-    supportsCustomFetch: false,
+    supportsCustomFetch: true,
   },
   [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: {
     api: 'openai-completions',
@@ -71,9 +107,30 @@ const PI_API_ADAPTERS = {
     loadStreamSimple: async () =>
       (await import('@earendil-works/pi-ai/api/openai-responses'))
         .streamSimple as unknown as PiStreamFn,
+    loadResponsesStream: async () =>
+      (await import('@earendil-works/pi-ai/api/openai-responses')).stream,
     supportsCustomFetch: true,
   },
 } satisfies Record<string, PiApiAdapter>;
+
+function bindTieredResponsesStream(
+  stream: typeof streamOpenAIResponses,
+  serviceTier: string,
+): PiStreamFn {
+  return (model, context, options) => {
+    const responsesModel = model as PiModel<'openai-responses'>;
+    // Pi 1.8's streamSimple drops serviceTier before stream can use it for pricing.
+    const effort = options?.reasoning
+      ? clampThinkingLevel(responsesModel, options.reasoning)
+      : 'off';
+    return stream(responsesModel, context, {
+      ...buildBaseOptions(responsesModel, context, options, options?.apiKey),
+      reasoningEffort: effort === 'off' ? undefined : effort,
+      serviceTier: serviceTier as OpenAIResponsesOptions['serviceTier'],
+      toolChoice: options?.toolChoice as OpenAIResponsesOptions['toolChoice'],
+    });
+  };
+}
 
 export type PiLanguageEndpointType = keyof typeof PI_API_ADAPTERS;
 
@@ -129,6 +186,8 @@ export function resolvePiApiAdapter(
 }
 
 type PiStreamBinding = {
+  shouldStream: boolean;
+  isCloudGateway?: boolean;
   accessToken?: string;
   vertex?: VertexAnthropicOptions['vertex'];
   apiKey?: string;
@@ -137,6 +196,9 @@ type PiStreamBinding = {
   maxRetries: number;
   maxTokens: number;
   requestParameters?: PiRequestParameters;
+  providerId?: string;
+  serviceTier?: string;
+  serviceTierKey?: string;
   temperature?: number;
   azureApiVersion?: string;
   cacheRetention?: CacheRetention;
@@ -153,18 +215,33 @@ function withTransportCode(error: unknown, init: RequestInit | undefined, code: 
 /**
  * A body that fails after its headers arrived is a dropped connection. The native message is
  * OS-localized and carries no status, so Pi's retry policy cannot classify it by text; mark it
- * here. An aborted request stays terminal through its stop reason. A request rejected before
- * headers keeps its existing retry classification and only gains a code, which Pi reads from the
- * cause of the SDK's connection error. The rejection does not say why no response arrived.
+ * here. An aborted request stays terminal through its stop reason. Report fetch rejections before
+ * the SDK wraps them, and tag errors without a code so Pi can identify a missing response.
  */
-function withRetryableBodyFailure(fetch: FetchFunction): FetchFunction {
+function withRetryableBodyFailure(
+  fetch: FetchFunction,
+  reportFetchFailure: ((error: unknown) => void) | undefined,
+  gatewayTrace?: TraceSpan,
+): FetchFunction {
   return async (input, init) => {
+    reportFetchFailure?.(undefined);
     let response: Response;
     try {
       response = await fetch(input, init);
     } catch (error) {
+      gatewayTrace?.setAttributes({
+        'cherry.gateway.request_id': diagnosticGatewayRequestId(
+          error instanceof Error && 'gatewayRequestId' in error
+            ? error.gatewayRequestId
+            : undefined,
+        ),
+      });
+      reportFetchFailure?.(error);
       throw withTransportCode(error, init, 'no_response');
     }
+    gatewayTrace?.setAttributes({
+      'cherry.gateway.request_id': readGatewayRequestId(response.headers),
+    });
     const source = response.ok ? response.body : null;
     if (!source) return response;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -193,17 +270,69 @@ function withRetryableBodyFailure(fetch: FetchFunction): FetchFunction {
   };
 }
 
+async function* classifyFiniteRejections(
+  source: AsyncIterable<AssistantMessageEvent>,
+  api: SupportedPiApi,
+) {
+  for await (const event of source) {
+    if (event.type === 'error' && event.reason === 'error') {
+      const failure = event.error.diagnostics?.findLast(
+        (entry) => entry.type === 'provider_response_failure',
+      );
+      const status = failure?.details?.statusCode ?? failure?.details?.status;
+      const message = failure?.error?.message ?? '';
+      // Only explicit mode rejections qualify. Preserve normal API error handling otherwise.
+      if (
+        (status === 400 || status === 422) &&
+        (failure?.error?.code === 'streaming_required' ||
+          /\bdoes not support (?:non[- ]streaming\b|["']?stream\s*=\s*false\b)/i.test(message) ||
+          /\b(?:only supports streaming|(?<!non[- ])streaming is required|(?:model|endpoint|operation) requires streaming|stream["']? must be (?:set to )?true)(?=\s*(?:[.!?"']|$)|\s+for\b)/i.test(
+            message,
+          ))
+      ) {
+        const error = Object.assign(new PiNonStreamingUnsupportedError(api), {
+          status,
+          body: failure?.details?.body,
+        });
+        yield providerErrorEvent(event.error, error);
+        return;
+      }
+    }
+    yield event;
+  }
+}
+
 export async function bindPiStream(
   adapter: PiApiAdapter,
   binding: PiStreamBinding,
 ): Promise<PiStreamFn> {
-  const streamSimple = await adapter.loadStreamSimple();
-  const fetch = adapter.supportsCustomFetch ? withRetryableBodyFailure(binding.fetch) : undefined;
+  if (!binding.shouldStream)
+    assertPiNonStreamingSupported(adapter.api, adapter.supportsCustomFetch);
+  const { serviceTier } = binding;
+  const responsesStream =
+    serviceTier !== undefined ? await adapter.loadResponsesStream?.() : undefined;
+  const streamSimple =
+    responsesStream && serviceTier !== undefined
+      ? bindTieredResponsesStream(responsesStream, serviceTier)
+      : await adapter.loadStreamSimple();
 
   return (model, context, options) => {
-    const { trace, ...providerOptions } = options ?? {};
+    const { reportFetchFailure, trace, ...providerOptions } = options ?? {};
+    const transportFetch = adapter.supportsCustomFetch
+      ? withRetryableBodyFailure(
+          binding.fetch,
+          reportFetchFailure,
+          binding.isCloudGateway ? trace : undefined,
+        )
+      : undefined;
+    const fetch =
+      transportFetch && !binding.shouldStream
+        ? createPiNonStreamingFetch(adapter.api, transportFetch)
+        : transportFetch;
     const maxTokens = options?.maxTokens ?? binding.maxTokens;
     const temperature = options?.temperature ?? binding.temperature;
+    const catalogModel = binding.requestParameters?.model;
+    const providerId = binding.providerId ?? binding.requestParameters?.providerId;
     const headers: ProviderHeaders = { ...options?.headers, ...binding.headers };
     if (binding.apiKey === '') {
       // SDKs require a key even for unauthenticated gateways. Suppress only generated auth.
@@ -230,10 +359,11 @@ export async function bindPiStream(
       headers,
       maxRetries: binding.maxRetries,
       maxTokens,
+      ...(binding.serviceTier !== undefined ? { serviceTier: binding.serviceTier } : {}),
       onPayload: async (payload, requestModel) => {
         const previous = await options?.onPayload?.(payload, requestModel);
         const resolvedPayload = previous === undefined ? payload : previous;
-        const requestPayload = binding.requestParameters
+        const parameterizedPayload = binding.requestParameters
           ? applyPiRequestParameters(
               resolvedPayload,
               adapter.api,
@@ -241,13 +371,36 @@ export async function bindPiStream(
               maxTokens,
               temperature,
             )
-          : resolvedPayload;
+          : applyPiServiceTier(
+              resolvedPayload,
+              adapter.api,
+              binding.serviceTier,
+              binding.serviceTierKey,
+            );
+        const requestPayload = applyPiRequestCompatibility(
+          parameterizedPayload,
+          requestModel,
+          catalogModel,
+          providerId,
+        );
         trace?.setAttributes(piModelPayloadAttributes(requestPayload, adapter.api));
         return requestPayload;
       },
       signal: options?.signal,
       temperature,
     } as Parameters<PiStreamFn>[2];
-    return streamSimple(model, normalizeContext(context), streamOptions);
+    const outboundContext = applyPiContextCompatibility(
+      sanitizePiToolSchemas(
+        normalizeContext(context),
+        adapter.api,
+        isPiGeminiChat(model, catalogModel),
+      ),
+      model,
+      catalogModel,
+      providerId,
+    );
+    const stream = streamSimple(model, outboundContext, streamOptions);
+    if (binding.shouldStream) return stream;
+    return lazyStream(model, async () => classifyFiniteRejections(await stream, adapter.api));
   };
 }

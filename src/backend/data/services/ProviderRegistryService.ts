@@ -192,7 +192,6 @@ function deriveSelectableEfforts(reasoning: ReasoningSupport, profile: Reasoning
   }
 
   return intrinsic.filter((selection) => {
-    if (selection === REASONING_EFFORT.ULTRA) return false;
     if (selection === REASONING_EFFORT.NONE) return profile.off !== undefined;
     if (selection === REASONING_EFFORT.AUTO) {
       return profile.auto !== undefined || profile.effort !== undefined;
@@ -228,7 +227,7 @@ export function projectRuntimeReasoning(
 ): NonNullable<Model['reasoning']> {
   return {
     controls: reasoning.controls,
-    defaultEffort: reasoning.defaultEffort === 'ultra' ? undefined : reasoning.defaultEffort,
+    defaultEffort: reasoning.defaultEffort,
     selectableEfforts: deriveSelectableEfforts(reasoning, profile),
     thinkingTokenLimits: reasoning.thinkingTokenLimits,
   };
@@ -406,6 +405,13 @@ export class ProviderRegistryService {
     return this.loader.parseRemoteSnapshot(input);
   }
 
+  hydrateCachedSnapshot(
+    input: unknown,
+    expectedVersions: { modelsVersion: string; providerModelsVersion: string },
+  ): MobileRemoteRegistrySnapshot | null {
+    return this.loader.hydrateCachedSnapshot(input, expectedVersions);
+  }
+
   installRemoteSnapshot(snapshot: MobileRemoteRegistrySnapshot): void {
     this.loader.installRemoteSnapshot(snapshot);
   }
@@ -550,12 +556,15 @@ export class ProviderRegistryService {
   private resolveServiceTierControlForModelData(
     context: ReasoningProviderContext,
     registryOverride: ProviderModelOverride | null,
+    serviceTierEndpoint?: EndpointType,
   ): ResolvedServiceTierControl | undefined {
     const profileProvider = this.findProfileProvider(context);
-    const endpointType = resolveReasoningEndpointType(
-      registryOverride?.endpointTypes,
-      context.defaultChatEndpoint ?? profileProvider?.defaultChatEndpoint ?? undefined,
-    );
+    const endpointType =
+      serviceTierEndpoint ??
+      resolveReasoningEndpointType(
+        registryOverride?.endpointTypes,
+        context.defaultChatEndpoint ?? profileProvider?.defaultChatEndpoint ?? undefined,
+      );
     const endpointControl = endpointType
       ? profileProvider?.endpointConfigs?.[endpointType]?.requestControls?.serviceTier
       : undefined;
@@ -649,6 +658,7 @@ export class ProviderRegistryService {
     providerId: string,
     modelId: string,
     providerConfig?: Omit<ReasoningProviderContext, 'id'>,
+    serviceTierEndpoint?: EndpointType,
   ): ModelRegistryLookup {
     const sourceProviderId =
       this.loader.findProvider(providerId)?.id ?? providerConfig?.presetProviderId ?? providerId;
@@ -669,6 +679,7 @@ export class ProviderRegistryService {
       serviceTierControl: this.resolveServiceTierControlForModelData(
         { ...providerConfig, id: providerId },
         registryOverride,
+        serviceTierEndpoint,
       ),
     };
   }

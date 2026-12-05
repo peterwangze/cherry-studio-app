@@ -2,8 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
-// Matches EAS_CLI_VERSION in the release workflows; update them together.
-export const EAS_CLI_VERSION = '24.4.2';
+// Matches package.json devDependencies["eas-cli"] and eas.json cli.version; update them together.
+export const EAS_CLI_VERSION = '27.11.0';
 
 type PlatformSettings = { channel?: string; env?: Record<string, string> };
 type BuildProfile = PlatformSettings & {
@@ -24,6 +24,7 @@ const TARGETS: Record<string, { profile: string; platform?: 'android' | 'ios'; r
   preview: { profile: 'preview' },
   apk: { profile: 'production', platform: 'android', release: true },
   'google-play': { profile: 'production-google-play', platform: 'android', release: true },
+  'domestic-stores': { profile: 'production-domestic-stores', platform: 'android', release: true },
   ios: { profile: 'production', platform: 'ios', release: true },
 };
 const FIXED_OPTIONS = new Set(['--channel', '--branch', '--environment', '--input-dir', '--json']);

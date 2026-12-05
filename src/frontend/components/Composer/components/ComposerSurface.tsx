@@ -1,13 +1,26 @@
 import { Composer, useComposerExpansion, useToast } from '@cherrystudio/ui/components';
-import { type PropsWithChildren, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import {
+  type ComponentProps,
+  createContext,
+  type PropsWithChildren,
+  use,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { loggerService } from '@/shared/core/logger/LoggerService';
 
 import {
   useComposerActions,
+  useComposerAttachments,
+  useComposerDraftSelector,
+  useComposerHasSendableContent,
+  useComposerIsSubmitting,
+  useComposerMeta,
   useComposerPresentationActions,
-  useComposerState,
 } from '../context/ComposerProvider';
 import { useComposerSendError } from '../hooks/useComposerSendError';
 import {
@@ -18,6 +31,14 @@ import {
 } from '../utils/composerAttachments';
 
 const logger = loggerService.withContext('ComposerSurface');
+const ComposerSubmitContext = createContext<((markdown: string) => Promise<void>) | null>(null);
+
+/** The same guarded submission used by the surface's send button. */
+export function useComposerSubmit() {
+  const submit = use(ComposerSubmitContext);
+  if (!submit) throw new Error('useComposerSubmit must be rendered inside a ComposerSurface');
+  return submit;
+}
 
 export type ComposerSendPayload = {
   attachments: readonly ComposerAttachmentReady[];
@@ -25,6 +46,8 @@ export type ComposerSendPayload = {
 };
 
 type ComposerSurfaceProps = PropsWithChildren<{
+  /** Chat can queue a follow-up while the current answer streams. */
+  allowFollowUp?: boolean;
   /** Omit for the default: there is text, or there is an attachment. */
   canSend?: boolean;
   dismissKeyboardOnSend?: boolean;
@@ -41,6 +64,15 @@ type ComposerSurfaceProps = PropsWithChildren<{
   testID?: string;
 }>;
 
+function selectDraft(draft: string) {
+  return draft;
+}
+
+function ComposerValueBridge(props: Omit<ComponentProps<typeof Composer>, 'value'>) {
+  const draft = useComposerDraftSelector(selectDraft);
+  return <Composer {...props} value={draft} />;
+}
+
 /**
  * The composer root, and the one piece of it that is not pluggable. Everything
  * inside is the caller's to arrange, but sending is a protocol rather than a
@@ -50,6 +82,7 @@ type ComposerSurfaceProps = PropsWithChildren<{
  * way to compose a composer that skips it.
  */
 export function ComposerSurface({
+  allowFollowUp = false,
   canSend,
   children,
   dismissKeyboardOnSend = true,
@@ -68,73 +101,114 @@ export function ComposerSurface({
     getSendErrorLabel,
     sendFailedLabel: labels?.sendFailed,
   });
-  const { attachments, draft, isSubmitting } = useComposerState();
+  const { failedSend, isFocused } = useComposerMeta();
+  useLayoutEffect(() => {
+    if (!failedSend || !isFocused) return;
+    const report = () => {
+      const failure = failedSend.get();
+      if (!failure) return;
+      failedSend.set(undefined);
+      reportSendError(failure.error, failure.attemptId);
+    };
+    const unsubscribe = failedSend.subscribe(report);
+    report();
+    return unsubscribe;
+  }, [failedSend, isFocused, reportSendError]);
+  const attachments = useComposerAttachments();
+  const isSubmitting = useComposerIsSubmitting();
+  const hasContent = useComposerHasSendableContent();
   const {
-    addAttachments,
+    restoreAttachments,
     beginSendAttempt,
     clearAttachments,
     editDraft,
     endSendAttempt,
+    getState,
     setDraft,
   } = useComposerActions();
   const { dismissInput } = useComposerPresentationActions();
+  const isStopOnly = streaming && !allowFollowUp;
+  const isSendable =
+    !isSubmitting && !hasImportingComposerAttachments(attachments) && (canSend ?? hasContent);
   // The composer's actions must not change with what was typed (see CherryUI's `Composer`), and
   // callers rebuild their handlers on every update, so the handlers read these when invoked.
-  const latest = useRef({ attachments, draft, onSend, onStop });
+  const latest = useRef({ canSend, isStopOnly, onSend, onStop });
   useLayoutEffect(() => {
-    latest.current = { attachments, draft, onSend, onStop };
+    latest.current = { canSend, isStopOnly, onSend, onStop };
   });
 
-  const handleSend = useCallback(async () => {
-    const { attachments, draft, onSend } = latest.current;
-    const attachmentSnapshot = attachments.filter(isComposerAttachmentReady);
-    if (attachmentSnapshot.length !== attachments.length) {
-      logger.warn('Ignored message send with attachments that are not ready');
-      toast.show({ label: labels?.sendFailed ?? t('chat.input.sendFailed'), variant: 'danger' });
-      return;
-    }
+  const handleSend = useCallback(
+    async (nativeDraft?: string) => {
+      const { attachments, draft } = getState();
+      const { onSend } = latest.current;
+      const attachmentSnapshot = attachments.filter(isComposerAttachmentReady);
+      if (attachmentSnapshot.length !== attachments.length) {
+        logger.warn('Ignored message send with attachments that are not ready');
+        toast.show({ label: labels?.sendFailed ?? t('chat.input.sendFailed'), variant: 'danger' });
+        return;
+      }
 
-    const attemptId = beginSendAttempt();
-    if (attemptId === null) {
-      logger.debug('Ignored duplicate message send');
-      return;
-    }
+      const attemptId = beginSendAttempt();
+      if (attemptId === null) {
+        logger.debug('Ignored duplicate message send');
+        return;
+      }
 
-    const draftSnapshot = draft;
+      const draftSnapshot = nativeDraft ?? draft;
 
-    setDraft('');
-    clearAttachments();
-    collapseEditor?.();
-    if (dismissKeyboardOnSend) {
-      // Native blur preserves the system keyboard transition that the dock follows.
-      dismissInput();
-    }
+      setDraft('');
+      clearAttachments();
+      collapseEditor?.();
+      if (dismissKeyboardOnSend) {
+        // Native blur preserves the system keyboard transition that the dock follows.
+        dismissInput();
+      }
 
-    try {
-      await onSend({ attachments: attachmentSnapshot, text: draftSnapshot.trim() });
-    } catch (error) {
-      reportSendError(error, attemptId);
-      setDraft((current) =>
-        current ? [draftSnapshot, current].filter(Boolean).join('\n') : draftSnapshot,
-      );
-      addAttachments([...attachmentSnapshot]);
-    } finally {
-      endSendAttempt();
-    }
-  }, [
-    beginSendAttempt,
-    clearAttachments,
-    collapseEditor,
-    dismissInput,
-    dismissKeyboardOnSend,
-    endSendAttempt,
-    reportSendError,
-    labels?.sendFailed,
-    addAttachments,
-    setDraft,
-    t,
-    toast,
-  ]);
+      try {
+        await onSend({ attachments: attachmentSnapshot, text: draftSnapshot.trim() });
+      } catch (error) {
+        setDraft((current) =>
+          current ? [draftSnapshot, current].filter(Boolean).join('\n') : draftSnapshot,
+        );
+        restoreAttachments(attachmentSnapshot);
+        if (failedSend) failedSend.set({ error, attemptId });
+        else reportSendError(error, attemptId);
+      } finally {
+        endSendAttempt();
+      }
+    },
+    [
+      beginSendAttempt,
+      clearAttachments,
+      collapseEditor,
+      dismissInput,
+      dismissKeyboardOnSend,
+      endSendAttempt,
+      failedSend,
+      getState,
+      reportSendError,
+      labels?.sendFailed,
+      restoreAttachments,
+      setDraft,
+      t,
+      toast,
+    ],
+  );
+  const handleReturnSubmit = useCallback(
+    async (markdown: string) => {
+      const { attachments, isSubmitting } = getState();
+      const { canSend, isStopOnly } = latest.current;
+      if (
+        !isStopOnly &&
+        !isSubmitting &&
+        !hasImportingComposerAttachments(attachments) &&
+        (canSend ?? hasComposerSendableContent(markdown, attachments))
+      ) {
+        await handleSend(markdown);
+      }
+    },
+    [getState, handleSend],
+  );
   const handleStop = useCallback(() => latest.current.onStop(), []);
   const sendLabel = labels?.send ?? t('chat.input.action.sendMessage');
   const stopLabel = labels?.stop ?? t('chat.input.action.stopGenerating');
@@ -144,21 +218,18 @@ export function ComposerSurface({
   );
 
   return (
-    <Composer
-      canSend={
-        !isSubmitting &&
-        !hasImportingComposerAttachments(attachments) &&
-        (canSend ?? hasComposerSendableContent(draft, attachments))
-      }
-      labels={composerLabels}
-      onChangeText={editDraft}
-      onSend={handleSend}
-      onStop={handleStop}
-      streaming={streaming}
-      testID={testID}
-      value={draft}
-    >
-      {children}
-    </Composer>
+    <ComposerSubmitContext value={handleReturnSubmit}>
+      <ComposerValueBridge
+        canSend={isSendable}
+        labels={composerLabels}
+        onChangeText={editDraft}
+        onSend={handleSend}
+        onStop={handleStop}
+        streaming={isStopOnly || (streaming && !hasContent)}
+        testID={testID}
+      >
+        {children}
+      </ComposerValueBridge>
+    </ComposerSubmitContext>
   );
 }

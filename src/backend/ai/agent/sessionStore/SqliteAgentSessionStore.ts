@@ -1,4 +1,6 @@
-import { and, desc, eq, inArray, isNotNull, notInArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
+import type { SQLiteDatabase } from 'expo-sqlite';
+import { ZodError } from 'zod';
 
 import {
   AppStatePolicy,
@@ -11,13 +13,37 @@ import {
 import { publishDataApiChanges } from '@/backend/data/dataApiChanges';
 import type { Database, DbService } from '@/backend/data/db/DbService';
 import { readSqliteRows } from '@/backend/data/db/readSqliteRows';
-import { agentSessionMessageTable, agentSessionTable } from '@/backend/data/db/schemas';
-import { createOrderedUuid } from '@/backend/data/db/schemas/_columnHelpers';
+import {
+  agentSessionMessageTable,
+  agentSessionTable,
+  agentTable,
+  createOrderedUuid,
+  monotonicUpdateTimestamp,
+  userModelTable,
+} from '@/backend/data/db/schemas';
+import { agentRowPolicy } from '@/backend/data/services/managedResources';
 import {
   messagePathIdsSql,
+  messagePathRowsSql,
+  messageTreeDepthsSql,
+  messageTreeOrder,
   newestLeafIdSql,
   sessionNewestLeafIdSql,
 } from '@/backend/data/services/utils/agentMessageTree';
+import {
+  advanceAgentSessionPositionTx,
+  attachAgentSessionMessagePartsAsync,
+  attachAgentSessionMessagePartsTx,
+  copyAgentSessionMessagePartsTx,
+  FULL_MESSAGE_PARTS,
+  messageHistoryBatches,
+  readAgentSessionToolOutputAsync,
+  readReasoningPartsAsync,
+  RUNTIME_HISTORY_ROW_OVERHEAD_BYTES,
+  validMessagePartPayload,
+  writeAgentSessionMessagePartsByIdTx,
+  writeAgentSessionMessagePartsTx,
+} from '@/backend/data/services/utils/agentSessionMessageParts';
 import {
   agentMessageViewColumns,
   agentMessageViewSqlColumns,
@@ -25,16 +51,26 @@ import {
   toAgentMessageView,
   toReadableAgentMessageViews,
   toAgentSessionView,
+  type AgentMessageViewRow,
+  type AgentMessageViewSqlRow,
 } from '@/backend/data/services/utils/agentSessionRows';
 import { requireActiveFolder } from '@/backend/data/services/utils/fileLibraryRows';
 import { toSearchableText } from '@/backend/data/services/utils/searchSnippet';
-import { type AgentMessageView, type AgentSessionView } from '@/shared/contracts/agent';
+import {
+  AgentMessageSiblingSchema,
+  AgentProtocolError,
+  type AgentMessageSibling,
+  type AgentMessageView,
+  type AgentReadToolOutputInput,
+  type AgentSessionView,
+} from '@/shared/contracts/agent';
+import type { DesktopDispatchSessionRef } from '@/shared/data/types/desktopDispatchTool';
 import { SkillActivationSchema } from '@/shared/data/types/skill';
 import { applyReplyEdits } from '@/shared/utils/assistantReply';
 import { messageTranslationText } from '@/shared/utils/messageTranslation';
 import { sha256HexOfText } from '@/shared/utils/sha256';
 
-import type { RuntimeContextCheckpoint } from '../runtime';
+import { RuntimeCorruptLaneError, type RuntimeContextCheckpoint } from '../runtime';
 import type {
   AgentSessionStore,
   DeleteTurnInput,
@@ -51,13 +87,13 @@ import type {
   ReserveRetryInput,
   ReserveSubmissionInput,
   ReserveSubmissionResult,
+  SaveCompletedMessagePartsInput,
 } from './AgentSessionStore';
 import { finalizeMessageStats } from './messageSettlement';
 
 const UNSETTLED_MESSAGE_STATUSES = ['pending', 'streaming'] as const;
 // 50 rows bind fewer parameters than SQLite's historical 999-variable ceiling.
 const FORK_INSERT_CHUNK_SIZE = 50;
-
 /**
  * Durable SQLite adapter for {@link AgentSessionStore}
  * (docs/references/agent/agent-persistence.md).
@@ -132,7 +168,11 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       // Renames deliberately do not touch lastActivityAt.
       const [row] = await tx
         .update(agentSessionTable)
-        .set({ name, isNameManuallyEdited: true })
+        .set({
+          name,
+          isNameManuallyEdited: true,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+        })
         .where(eq(agentSessionTable.id, sessionId))
         .returning();
       return row ? toAgentSessionView(row) : null;
@@ -147,7 +187,11 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
     const session = await this.dbService.withWriteTx(async (tx) => {
       const [row] = await tx
         .update(agentSessionTable)
-        .set({ name, isNameManuallyEdited: false })
+        .set({
+          name,
+          isNameManuallyEdited: false,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+        })
         .where(
           and(
             eq(agentSessionTable.id, sessionId),
@@ -170,7 +214,11 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       // FK's ON DELETE SET NULL fallback can clear the lineage invisibly.
       await tx
         .update(agentSessionTable)
-        .set({ forkBoundaryMessageId: null, forkedFromSessionId: null })
+        .set({
+          forkBoundaryMessageId: null,
+          forkedFromSessionId: null,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+        })
         .where(eq(agentSessionTable.forkedFromSessionId, sessionId));
       // Break the tree first: a deep self-FK cascade can exceed SQLite's trigger depth.
       await tx
@@ -191,11 +239,22 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
   ): Promise<ReserveInitialSubmissionResult> {
     return this.dbService.withWriteTx(async (tx) => {
       if (input.workspaceFolderId) await requireActiveFolder(tx, input.workspaceFolderId);
+      await assertReservationModelsAllowed(tx, input);
+      let sessionModelId = input.sessionModelId;
+      if (sessionModelId) {
+        const [registered] = await tx
+          .select({ id: userModelTable.id })
+          .from(userModelTable)
+          .where(eq(userModelTable.id, sessionModelId))
+          .limit(1);
+        if (!registered) sessionModelId = undefined;
+      }
       const [sessionRow] = await tx
         .insert(agentSessionTable)
         .values({
           id: input.sessionId,
           agentId: input.agentId,
+          model: sessionModelId,
           workspaceFolderId: input.workspaceFolderId,
         })
         .returning();
@@ -239,12 +298,14 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         if (!parent)
           throw new Error('The submission continues from a message that no longer exists.');
       }
+      await assertReservationModelsAllowed(tx, input);
       const { reservedAt, ...reserved } = await insertSubmission(tx, { ...input, parentMessageId });
       await tx
         .update(agentSessionTable)
         .set({
           lastActivityAt: sql`max(${agentSessionTable.lastActivityAt}, ${reservedAt})`,
           activeNodeId: reserved.assistantMessage.id,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
         })
         .where(eq(agentSessionTable.id, input.sessionId));
       return reserved;
@@ -265,16 +326,20 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         .limit(1);
       if (!user || user.role !== 'user' || !user.turnId)
         throw new Error('The question to answer no longer exists.');
+      await assertReservationModelsAllowed(tx, input);
+      const [pos] = await advanceAgentSessionPositionTx(tx, input.sessionId, 1);
       const [assistantRow] = await tx
         .insert(agentSessionMessageTable)
         .values({
           id: input.assistantMessageId,
           sessionId: input.sessionId,
           parentId: user.id,
+          pos: pos!,
+          replyId: user.id,
           turnId: user.turnId,
           role: 'assistant',
           status: 'pending',
-          data: { parts: [] },
+          data: {},
           modelId: input.modelId,
           inferenceSnapshot: input.inferenceSnapshot,
         })
@@ -284,12 +349,15 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         .set({
           lastActivityAt: sql`max(${agentSessionTable.lastActivityAt}, ${assistantRow.createdAt})`,
           activeNodeId: assistantRow.id,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
         })
         .where(eq(agentSessionTable.id, input.sessionId));
       return {
         turnId: user.turnId,
-        userMessage: toAgentMessageView(user),
-        assistantMessage: toAgentMessageView(assistantRow),
+        userMessage: toAgentMessageView(
+          (await attachAgentSessionMessagePartsTx(tx, [user], FULL_MESSAGE_PARTS))[0]!,
+        ),
+        assistantMessage: toAgentMessageView({ ...assistantRow, parts: [] }),
         additionalAssistantMessages: [],
       };
     });
@@ -308,7 +376,10 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       const [row] = leaf
         ? await tx
             .update(agentSessionTable)
-            .set({ activeNodeId: leaf.id })
+            .set({
+              activeNodeId: leaf.id,
+              updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+            })
             .where(eq(agentSessionTable.id, sessionId))
             .returning()
         : await tx.select().from(agentSessionTable).where(eq(agentSessionTable.id, sessionId));
@@ -352,28 +423,10 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         return { status: 'fork-point-unsettled' };
       }
 
-      const [forked] = await tx
-        .insert(agentSessionTable)
-        .values({
-          agentId: source.agentId,
-          workspaceFolderId: source.workspaceFolderId,
-          forkedFromSessionId: source.id,
-          // A fork copies history but creates no conversation activity of its
-          // own. Keep the last included message's original activity time.
-          lastActivityAt:
-            anchor.role === 'assistant'
-              ? (anchor.stats?.runtimeTiming?.completedAt ?? anchor.createdAt)
-              : anchor.createdAt,
-          // Falls back to the source's name. Auto-naming will not rewrite
-          // either form later, because neither is empty nor matches the
-          // first-user-message name the naming policy expects to overwrite.
-          name: input.name ?? source.name,
-          isNameManuallyEdited: source.isNameManuallyEdited,
-        })
-        .returning();
-
       // The copy is the anchor's ancestor chain, in transcript order.
+      const order = messageTreeOrder(tx, input.sessionId);
       const copied = await tx
+        .with(order)
         .select({
           createdAt: agentSessionMessageTable.createdAt,
           data: agentSessionMessageTable.data,
@@ -388,6 +441,7 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
           turnId: agentSessionMessageTable.turnId,
         })
         .from(agentSessionMessageTable)
+        .innerJoin(order, eq(order.id, agentSessionMessageTable.id))
         .where(
           and(
             eq(agentSessionMessageTable.sessionId, input.sessionId),
@@ -398,7 +452,27 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
             sql`${agentSessionMessageTable.id} IN (${messagePathIdsSql(input.sessionId, anchor.id)})`,
           ),
         )
-        .orderBy(agentSessionMessageTable.createdAt, agentSessionMessageTable.id);
+        .orderBy(asc(order.depth), agentSessionMessageTable.id);
+
+      const [forked] = await tx
+        .insert(agentSessionTable)
+        .values({
+          agentId: source.agentId,
+          lastPos: copied.length,
+          model: source.model,
+          workspaceFolderId: source.workspaceFolderId,
+          forkedFromSessionId: source.id,
+          // A fork copies history but creates no conversation activity of its
+          // own. Keep the last included message's original activity time.
+          lastActivityAt:
+            anchor.role === 'assistant'
+              ? (anchor.stats?.runtimeTiming?.completedAt ?? anchor.createdAt)
+              : anchor.createdAt,
+          // Keep the source title until the fork admits its own first input.
+          name: input.name ?? source.name,
+          isNameManuallyEdited: false,
+        })
+        .returning();
 
       const forkedTurnIds = new Map<string, string>();
       const messageCopies: ForkedMessageCopy[] = [];
@@ -408,10 +482,12 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       // across the chunked multi-row inserts below. The copy is one straight
       // branch: each row's parent is the previous copied row.
       const copiedIds = new Map(copied.map((row) => [row.id, createOrderedUuid()]));
-      const copiedRows = copied.map((row) => {
+      let nearestUserId: string | null = null;
+      const copiedRows = copied.map((row, index) => {
         const copiedMessageId = copiedIds.get(row.id)!;
         const copiedParentId = parentId;
         parentId = copiedMessageId;
+        if (row.role === 'user') nearestUserId = copiedMessageId;
         const copiedTurnId = reissueTurnId(forkedTurnIds, row.turnId);
         messageCopies.push({
           source: { id: row.id, turnId: row.turnId },
@@ -423,31 +499,15 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         return {
           // Deliberate exception to the "never write createdAt" rule in
           // `_columnHelpers.ts`: the fork presents the same history, so its
-          // rows keep the moment they were originally written. Ordering still
-          // holds because createdAt is the major sort key and the reissued ids
-          // break ties in the same direction as the source.
+          // rows keep the moment they were originally written. Parent links
+          // preserve execution order even when queued inputs were steered.
           createdAt: row.createdAt,
-          data: {
-            ...row.data,
-            parts: row.data.parts.map((part) =>
-              part.type === 'text' && part.quotes
-                ? {
-                    ...part,
-                    quotes: [
-                      {
-                        ...part.quotes[0],
-                        sourceMessageId:
-                          copiedIds.get(part.quotes[0].sourceMessageId) ??
-                          part.quotes[0].sourceMessageId,
-                      },
-                    ] as [(typeof part.quotes)[0]],
-                  }
-                : part,
-            ),
-          },
+          data: row.data,
           error: row.error,
           id: copiedMessageId,
           parentId: copiedParentId,
+          pos: index + 1,
+          replyId: row.role === 'assistant' ? nearestUserId : null,
           inferenceSnapshot: row.inferenceSnapshot,
           modelId: row.modelId,
           role: row.role,
@@ -465,6 +525,19 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         await tx
           .insert(agentSessionMessageTable)
           .values(copiedRows.slice(index, index + FORK_INSERT_CHUNK_SIZE));
+      }
+
+      for (const row of copied) {
+        await copyAgentSessionMessagePartsTx(
+          tx,
+          row.id,
+          {
+            sessionId: forked.id,
+            messageId: copiedIds.get(row.id)!,
+            timestampMs: row.createdAt,
+          },
+          copiedIds,
+        );
       }
 
       if (!forkBoundaryMessageId) {
@@ -506,6 +579,135 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
     });
   }
 
+  async syncInputParents(
+    sessionId: string,
+    inputs: readonly {
+      userMessageId: string;
+      assistantMessageId: string;
+      parentMessageId: string | null;
+    }[],
+    selection?: { from: string; to: string },
+  ): Promise<boolean> {
+    if (!inputs.length) return false;
+    const userIds = [...new Set(inputs.map((input) => input.userMessageId))];
+    const existingRows = await this.dbService
+      .getDb()
+      .select({
+        id: agentSessionMessageTable.id,
+        parentId: agentSessionMessageTable.parentId,
+      })
+      .from(agentSessionMessageTable)
+      .where(
+        and(
+          eq(agentSessionMessageTable.sessionId, sessionId),
+          eq(agentSessionMessageTable.role, 'user'),
+          inArray(agentSessionMessageTable.id, userIds),
+        ),
+      );
+    const existingById = new Map(existingRows.map((row) => [row.id, row.parentId ?? null]));
+    const hasParentDiff = inputs.some(
+      (input) =>
+        existingById.has(input.userMessageId) &&
+        existingById.get(input.userMessageId) !== input.parentMessageId,
+    );
+    const hasSelectionChange = Boolean(selection && selection.from !== selection.to);
+    if (!hasParentDiff && !hasSelectionChange) return false;
+
+    const changed = await this.dbService.withWriteTx(async (tx) => {
+      let updated = false;
+      const currentRows = await tx
+        .select({
+          id: agentSessionMessageTable.id,
+          parentId: agentSessionMessageTable.parentId,
+        })
+        .from(agentSessionMessageTable)
+        .where(
+          and(
+            eq(agentSessionMessageTable.sessionId, sessionId),
+            eq(agentSessionMessageTable.role, 'user'),
+            inArray(agentSessionMessageTable.id, userIds),
+          ),
+        );
+      const currentById = new Map(currentRows.map((row) => [row.id, row.parentId ?? null]));
+      for (const input of inputs) {
+        if (
+          !currentById.has(input.userMessageId) ||
+          currentById.get(input.userMessageId) === input.parentMessageId
+        )
+          continue;
+        // A removed reservation may belong to a discarded working copy. Never restore a
+        // dangling parent while reconciling receipts during recovery.
+        if (input.parentMessageId) {
+          const [parent] = await tx
+            .select({ id: agentSessionMessageTable.id })
+            .from(agentSessionMessageTable)
+            .where(
+              and(
+                eq(agentSessionMessageTable.id, input.parentMessageId),
+                eq(agentSessionMessageTable.sessionId, sessionId),
+              ),
+            )
+            .limit(1);
+          if (!parent) continue;
+        }
+        await tx
+          .update(agentSessionMessageTable)
+          .set({ parentId: input.parentMessageId })
+          .where(
+            and(
+              eq(agentSessionMessageTable.sessionId, sessionId),
+              eq(agentSessionMessageTable.id, input.userMessageId),
+              eq(agentSessionMessageTable.role, 'user'),
+            ),
+          );
+        currentById.set(input.userMessageId, input.parentMessageId);
+        updated = true;
+      }
+      // A relationship repair never infers a user selection, particularly across model lanes.
+      if (hasSelectionChange && selection) {
+        const [session] = await tx
+          .select({ activeNodeId: agentSessionTable.activeNodeId })
+          .from(agentSessionTable)
+          .where(eq(agentSessionTable.id, sessionId))
+          .limit(1);
+        if (session?.activeNodeId === selection.from) {
+          const [target] = await tx
+            .select({ id: agentSessionMessageTable.id })
+            .from(agentSessionMessageTable)
+            .where(
+              and(
+                eq(agentSessionMessageTable.id, selection.to),
+                eq(agentSessionMessageTable.sessionId, sessionId),
+              ),
+            )
+            .limit(1);
+          if (target) {
+            await tx
+              .update(agentSessionTable)
+              .set({
+                activeNodeId: selection.to,
+                updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+              })
+              .where(
+                and(
+                  eq(agentSessionTable.id, sessionId),
+                  eq(agentSessionTable.activeNodeId, selection.from),
+                ),
+              );
+            updated = true;
+          }
+        }
+      }
+      return updated;
+    });
+    if (changed)
+      publishDataApiChanges([
+        `/agent-sessions/${sessionId}`,
+        `/agent-sessions/${sessionId}/messages`,
+      ]);
+    return changed;
+  }
+
   async editMessage(input: EditMessageInput): Promise<EditMessageResult> {
     const result = await this.dbService.withWriteTx(async (tx): Promise<EditMessageResult> => {
       const [session] = await tx
@@ -535,7 +737,8 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
           ),
         )
         .limit(1);
-      const parts = applyReplyEdits(source.data.parts, input.parts);
+      const [assembled] = await attachAgentSessionMessagePartsTx(tx, [source], FULL_MESSAGE_PARTS);
+      const parts = applyReplyEdits(toRuntimeMessageView(assembled!).parts, input.parts);
       if (
         session.runtimeRevision !== input.expectedRevision ||
         source.role !== 'assistant' ||
@@ -560,17 +763,22 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       // Later checkpoints may retain the old answer verbatim. Rebuilding falls back to an earlier
       // one and replays the edited transcript, unless a copy refreshes its newest answer below.
       await clearCheckpointsFrom(tx, input.sessionId, firstRow!);
-      const data = { ...source.data, parts };
+      const data = { ...source.data };
       delete data.translations;
       const [row] = await tx
         .update(agentSessionMessageTable)
         .set({
           data,
-          searchableText: toSearchableText(parts),
           stats: source.stats ? { ...source.stats, contextTokens: undefined } : null,
         })
         .where(eq(agentSessionMessageTable.id, source.id))
         .returning(agentMessageViewColumns);
+      await writeAgentSessionMessagePartsTx(tx, {
+        sessionId: input.sessionId,
+        messageId: row.id,
+        parts,
+        timestampMs: row.updatedAt,
+      });
       for (const { assistantMessageId, checkpoint } of input.contextCheckpoints)
         await tx
           .update(agentSessionMessageTable)
@@ -589,9 +797,10 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         .set({
           runtimeRevision: input.expectedRevision + 1,
           lastActivityAt: Date.now(),
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
         })
         .where(eq(agentSessionTable.id, session.id));
-      return { status: 'edited', message: toAgentMessageView(row) };
+      return { status: 'edited', message: toAgentMessageView({ ...row, parts }) };
     });
     if (result.status === 'edited')
       publishDataApiChanges([
@@ -605,7 +814,11 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
   async deleteTurn(input: DeleteTurnInput): Promise<DeleteTurnResult> {
     const result = await this.dbService.withWriteTx(async (tx): Promise<DeleteTurnResult> => {
       const [session] = await tx
-        .select({ id: agentSessionTable.id })
+        .select({
+          id: agentSessionTable.id,
+          activeNodeId: agentSessionTable.activeNodeId,
+          forkBoundaryMessageId: agentSessionTable.forkBoundaryMessageId,
+        })
         .from(agentSessionTable)
         .where(eq(agentSessionTable.id, input.sessionId))
         .limit(1);
@@ -613,7 +826,7 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         return { status: 'session-not-found' };
       }
 
-      const turnRows = await tx
+      let turnRows = await tx
         .select({
           createdAt: agentSessionMessageTable.createdAt,
           id: agentSessionMessageTable.id,
@@ -632,6 +845,32 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       if (turnRows.length === 0) {
         return { status: 'turn-not-found' };
       }
+      const answer = input.messageId
+        ? turnRows.find((row) => row.id === input.messageId && row.role === 'assistant')
+        : undefined;
+      if (input.messageId && !answer) return { status: 'turn-not-found' };
+      const branchDeleted = Boolean(
+        answer &&
+        turnRows.some(
+          (row) =>
+            row.role === 'assistant' && row.id !== answer.id && row.parentId === answer.parentId,
+        ),
+      );
+      if (branchDeleted) {
+        turnRows = await tx.all<(typeof turnRows)[number]>(sql`
+          WITH RECURSIVE branch(id) AS (
+            SELECT id FROM agent_session_message
+            WHERE session_id = ${input.sessionId} AND id = ${answer!.id}
+            UNION ALL
+            SELECT child.id FROM agent_session_message AS child
+            JOIN branch ON child.parent_id = branch.id
+            WHERE child.session_id = ${input.sessionId}
+          )
+          SELECT id, parent_id AS "parentId", role, status, created_at AS "createdAt"
+          FROM agent_session_message WHERE id IN (SELECT id FROM branch)
+          ORDER BY created_at, id
+        `);
+      }
       if (
         turnRows.some((row) =>
           (UNSETTLED_MESSAGE_STATUSES as readonly string[]).includes(row.status),
@@ -643,50 +882,86 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       await clearCheckpointsFrom(tx, input.sessionId, turnRows[0]!);
 
       const deletedMessageIds = turnRows.map((row) => row.id);
+      const deletedIds = new Set(deletedMessageIds);
       await tx
         .update(agentSessionTable)
-        .set({ runtimeRevision: sql`${agentSessionTable.runtimeRevision} + 1` })
+        .set({
+          runtimeRevision: sql`${agentSessionTable.runtimeRevision} + 1`,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+          ...(session.forkBoundaryMessageId && deletedIds.has(session.forkBoundaryMessageId)
+            ? { forkBoundaryMessageId: null }
+            : {}),
+        })
         .where(eq(agentSessionTable.id, input.sessionId));
-      // The boundary column is application-owned, so the delete below would
-      // otherwise leave this Session pointing at a row that no longer exists.
-      await tx
-        .update(agentSessionTable)
-        .set({ forkBoundaryMessageId: null })
-        .where(
-          and(
-            eq(agentSessionTable.id, input.sessionId),
-            inArray(agentSessionTable.forkBoundaryMessageId, deletedMessageIds),
-          ),
-        );
+      if (branchDeleted) {
+        // Break every edge before deleting: deep histories must not depend on SQLite's
+        // trigger depth, and each batch stays below its historical parameter limit.
+        const batchSize = 200;
+        for (let offset = 0; offset < deletedMessageIds.length; offset += batchSize) {
+          await tx
+            .update(agentSessionMessageTable)
+            .set({ parentId: null })
+            .where(
+              inArray(
+                agentSessionMessageTable.id,
+                deletedMessageIds.slice(offset, offset + batchSize),
+              ),
+            );
+        }
+        for (let offset = 0; offset < deletedMessageIds.length; offset += batchSize) {
+          await tx
+            .delete(agentSessionMessageTable)
+            .where(
+              inArray(
+                agentSessionMessageTable.id,
+                deletedMessageIds.slice(offset, offset + batchSize),
+              ),
+            );
+        }
+        if (session.activeNodeId && deletedIds.has(session.activeNodeId)) {
+          const [leaf] = await tx.all<{ id: string }>(
+            newestLeafIdSql(input.sessionId, answer!.parentId!),
+          );
+          await tx
+            .update(agentSessionTable)
+            .set({
+              activeNodeId: leaf?.id ?? null,
+              updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+            })
+            .where(eq(agentSessionTable.id, input.sessionId));
+        }
+      } else {
+        await removeTurnRows(tx, input.sessionId, turnRows);
+      }
 
-      await removeTurnRows(tx, input.sessionId, turnRows);
-
-      // Deleting the newest turn must give the Session back its previous
-      // activity time; list ordering is recency, and a deleted turn is no
-      // longer activity. Deleting an older turn recomputes the same value.
-      const [newest] = await tx
+      // Creation order can differ from completion order for parallel or steered inputs.
+      // Only removing the latest surviving activity should rewind Session recency.
+      const [remaining] = await tx
         .select({
-          createdAt: agentSessionMessageTable.createdAt,
-          role: agentSessionMessageTable.role,
-          stats: agentSessionMessageTable.stats,
+          lastActivityAt: sql<number | null>`max(CASE
+            WHEN ${agentSessionMessageTable.role} = 'assistant' THEN
+              coalesce(json_extract(${agentSessionMessageTable.stats}, '$.runtimeTiming.completedAt'),
+                ${agentSessionMessageTable.createdAt})
+            ELSE ${agentSessionMessageTable.createdAt}
+          END)`,
         })
         .from(agentSessionMessageTable)
-        .where(eq(agentSessionMessageTable.sessionId, input.sessionId))
-        .orderBy(desc(agentSessionMessageTable.createdAt), desc(agentSessionMessageTable.id))
-        .limit(1);
-      if (newest) {
+        .where(eq(agentSessionMessageTable.sessionId, input.sessionId));
+      if (remaining && remaining.lastActivityAt !== null) {
         await tx
           .update(agentSessionTable)
           .set({
-            lastActivityAt:
-              newest.role === 'assistant'
-                ? (newest.stats?.runtimeTiming?.completedAt ?? newest.createdAt)
-                : newest.createdAt,
+            lastActivityAt: remaining.lastActivityAt,
+            updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
           })
           .where(eq(agentSessionTable.id, input.sessionId));
       }
 
-      return { deletedMessageIds, status: 'deleted' };
+      return {
+        deletedMessageIds,
+        status: 'deleted',
+        ...(branchDeleted ? { branchDeleted: true as const } : {}),
+      };
     });
     if (result.status === 'deleted') {
       publishDataApiChanges(['/agent-sessions', `/agent-sessions/${input.sessionId}`]);
@@ -732,13 +1007,12 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       ) {
         throw new Error('The retry source is not a settled leaf answer of this session.');
       }
+      await assertReservationModelsAllowed(tx, input);
       const turnId = createOrderedUuid();
       const [userRow] = await tx
         .update(agentSessionMessageTable)
         .set({
           turnId,
-          data: { ...user.data, parts: input.userParts },
-          searchableText: toSearchableText(input.userParts),
         })
         .where(eq(agentSessionMessageTable.id, user.id))
         .returning(agentMessageViewColumns);
@@ -751,8 +1025,6 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       const values = {
         turnId,
         status: 'pending',
-        data: { ...source.data, parts: retainedParts },
-        searchableText: toSearchableText(retainedParts),
         error: null,
         // The only summary that could cover the replaced answer is its own:
         // it is the last message, so earlier checkpoints stay valid.
@@ -769,6 +1041,18 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         .set(values)
         .where(eq(agentSessionMessageTable.id, source.id))
         .returning(agentMessageViewColumns);
+      await writeAgentSessionMessagePartsTx(tx, {
+        sessionId: input.sessionId,
+        messageId: userRow.id,
+        parts: input.userParts,
+        timestampMs: userRow.updatedAt,
+      });
+      await writeAgentSessionMessagePartsTx(tx, {
+        sessionId: input.sessionId,
+        messageId: assistantRow.id,
+        parts: retainedParts,
+        timestampMs: assistantRow.updatedAt,
+      });
       // Sibling answers keep their own correlation with the question's previous turn id.
       await tx
         .update(agentSessionMessageTable)
@@ -785,30 +1069,36 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
           lastActivityAt: Date.now(),
           runtimeRevision: sql`${agentSessionTable.runtimeRevision} + 1`,
           activeNodeId: source.id,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
         })
         .where(eq(agentSessionTable.id, input.sessionId));
       return {
         turnId,
-        userMessage: toAgentMessageView(userRow),
-        assistantMessage: toAgentMessageView(assistantRow),
+        userMessage: toAgentMessageView({ ...userRow, parts: input.userParts }),
+        assistantMessage: toAgentMessageView({ ...assistantRow, parts: retainedParts }),
         additionalAssistantMessages: [],
       };
     });
   }
 
   async listMessages(sessionId: string, through?: string | null): Promise<AgentMessageView[]> {
-    const rows = await this.dbService
-      .getDb()
+    const db = this.dbService.getDb();
+    const order = messageTreeOrder(db, sessionId);
+    const rows = await db
+      .with(order)
       .select(agentMessageViewColumns)
       .from(agentSessionMessageTable)
+      .innerJoin(order, eq(order.id, agentSessionMessageTable.id))
       .where(
         and(
           eq(agentSessionMessageTable.sessionId, sessionId),
           sql`${agentSessionMessageTable.id} IN (${messagePathIdsSql(sessionId, through)})`,
         ),
       )
-      .orderBy(agentSessionMessageTable.createdAt, agentSessionMessageTable.id);
-    return rows.map(toAgentMessageView);
+      .orderBy(asc(order.depth), agentSessionMessageTable.id);
+    return (await attachAgentSessionMessagePartsTx(db, rows, FULL_MESSAGE_PARTS)).map(
+      toAgentMessageView,
+    );
   }
 
   async getMessage(
@@ -816,8 +1106,8 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
     messageId: string,
     options?: { tolerateInvalidParts?: boolean },
   ): Promise<AgentMessageView | null> {
-    const [row] = await this.dbService
-      .getDb()
+    const db = this.dbService.getDb();
+    const [row] = await db
       .select(agentMessageViewColumns)
       .from(agentSessionMessageTable)
       .where(
@@ -828,14 +1118,30 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       )
       .limit(1);
     if (!row) return null;
-    return options?.tolerateInvalidParts
-      ? (toReadableAgentMessageViews([row])[0] ?? null)
-      : toAgentMessageView(row);
+    const [assembled] = await attachAgentSessionMessagePartsTx(db, [row], FULL_MESSAGE_PARTS);
+    if (options?.tolerateInvalidParts) {
+      return toReadableAgentMessageViews([assembled!])[0] ?? null;
+    }
+    return toRuntimeMessageView(assembled!);
+  }
+
+  readToolOutput(lookup: AgentReadToolOutputInput, signal?: AbortSignal) {
+    return this.dbService.withRead(
+      (sqlite) => readAgentSessionToolOutputAsync(sqlite, lookup, signal),
+      signal,
+    );
+  }
+
+  readReasoningParts(sessionId: string, messageId: string, signal?: AbortSignal) {
+    return this.dbService.withRead(
+      (sqlite) => readReasoningPartsAsync(sqlite, sessionId, messageId, signal),
+      signal,
+    );
   }
 
   async listTurnMessages(sessionId: string, turnId: string): Promise<AgentMessageView[]> {
-    const rows = await this.dbService
-      .getDb()
+    const db = this.dbService.getDb();
+    const rows = await db
       .select(agentMessageViewColumns)
       .from(agentSessionMessageTable)
       .where(
@@ -845,7 +1151,34 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         ),
       )
       .orderBy(agentSessionMessageTable.createdAt, agentSessionMessageTable.id);
-    return rows.map(toAgentMessageView);
+    return (await attachAgentSessionMessagePartsTx(db, rows, FULL_MESSAGE_PARTS)).map(
+      toAgentMessageView,
+    );
+  }
+
+  async listBranchSiblings(
+    sessionId: string,
+    parentId: string | null,
+  ): Promise<AgentMessageSibling[]> {
+    const rows = await this.dbService
+      .getDb()
+      .select({
+        id: agentSessionMessageTable.id,
+        modelId: agentSessionMessageTable.modelId,
+        status: agentSessionMessageTable.status,
+        siblingsGroupId: agentSessionMessageTable.siblingsGroupId,
+      })
+      .from(agentSessionMessageTable)
+      .where(
+        and(
+          eq(agentSessionMessageTable.sessionId, sessionId),
+          parentId === null
+            ? isNull(agentSessionMessageTable.parentId)
+            : eq(agentSessionMessageTable.parentId, parentId),
+        ),
+      )
+      .orderBy(agentSessionMessageTable.createdAt, agentSessionMessageTable.id);
+    return rows.map((row) => AgentMessageSiblingSchema.parse(row));
   }
 
   async hasChildren(sessionId: string, messageId: string): Promise<boolean> {
@@ -871,61 +1204,117 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
     sessionId: string,
     afterTurnId: string | null,
     through?: string | null,
+    options?: { includeReferencedFiles?: boolean; signal?: AbortSignal },
   ) {
-    const sqlite = this.dbService.getSqlite();
-    const onPath = sql`message.id IN (${messagePathIdsSql(sessionId, through)})`;
-    const [anchor] =
-      afterTurnId === null
-        ? []
-        : await readSqliteRows<{ createdAt: number; id: string }>(
-            sqlite,
-            sql`
-              SELECT created_at AS "createdAt", id FROM agent_session_message AS message
+    return this.dbService.withRead(async (sqlite) => {
+      const signal = options?.signal;
+      const [anchor] =
+        afterTurnId === null
+          ? []
+          : await readSqliteRows<{ distance: number }>(
+              sqlite,
+              sql`
+              WITH path AS MATERIALIZED (${messagePathRowsSql(sessionId, through)})
+              SELECT path.distance AS "distance"
+              FROM path
+              JOIN agent_session_message AS message ON message.id = path.id
               WHERE message.session_id = ${sessionId} AND message.turn_id = ${afterTurnId}
-                AND ${onPath}
-              ORDER BY created_at DESC, id DESC
+              ORDER BY path.distance ASC, message.id DESC
               LIMIT 1
             `,
-          );
-    const anchorFound = afterTurnId === null || anchor !== undefined;
-    const historyRows = await readSqliteRows<Parameters<typeof fromAgentMessageViewSqlRow>[0]>(
-      sqlite,
-      sql`
-        SELECT ${agentMessageViewSqlColumns} FROM agent_session_message AS message
-        WHERE message.session_id = ${sessionId} AND ${onPath}
-          ${
-            anchor
-              ? sql`AND (message.created_at > ${anchor.createdAt}
-                  OR (message.created_at = ${anchor.createdAt} AND message.id > ${anchor.id}))`
-              : sql``
-          }
-        ORDER BY message.created_at, message.id
+              signal,
+            );
+      const anchorFound = afterTurnId === null || anchor !== undefined;
+      const orderedNodes = await readSqliteRows<{ id: string; rowBytes: number }>(
+        sqlite,
+        sql`
+        WITH path AS MATERIALIZED (${messagePathRowsSql(sessionId, through)})
+        SELECT path.id AS "id",
+          octet_length(message.data)
+            + COALESCE(octet_length(message.stats), 0)
+            + COALESCE(octet_length(message.inference_snapshot), 0)
+            + COALESCE((SELECT sum(octet_length(payload) + ${RUNTIME_HISTORY_ROW_OVERHEAD_BYTES})
+                FROM agent_session_message_part WHERE message_id = path.id), 0)
+            + COALESCE((SELECT sum(octet_length(output) + ${RUNTIME_HISTORY_ROW_OVERHEAD_BYTES})
+                FROM agent_session_tool_output WHERE message_id = path.id), 0)
+            + ${RUNTIME_HISTORY_ROW_OVERHEAD_BYTES} AS "rowBytes"
+        FROM path
+        JOIN agent_session_message AS message ON message.id = path.id
+        WHERE message.session_id = ${sessionId}
+          ${anchor ? sql`AND path.distance < ${anchor.distance}` : sql``}
+        ORDER BY path.distance DESC, message.id ASC
       `,
-    );
-    const messageRows = await readSqliteRows<{ id: string }>(
-      sqlite,
-      sql`SELECT id FROM agent_session_message AS message
-        WHERE message.session_id = ${sessionId} AND ${onPath} LIMIT 1`,
-    );
-    return {
-      anchorFound,
-      hasMessages: messageRows.length > 0,
-      history: historyRows.map((row) => toAgentMessageView(fromAgentMessageViewSqlRow(row))),
-      referencedFileEntryIds: await this.listReferencedFileEntryIds(sessionId, through),
-    };
+        signal,
+      );
+      const history: AgentMessageView[] = [];
+      for (const batch of messageHistoryBatches(orderedNodes)) {
+        const batchIds = batch.map(({ id }) => id);
+        const rows = await readSqliteRows<AgentMessageViewSqlRow>(
+          sqlite,
+          sql`
+          SELECT ${agentMessageViewSqlColumns}
+          FROM agent_session_message AS message
+          WHERE message.session_id = ${sessionId}
+            AND message.id IN (${sql.join(
+              batchIds.map((id) => sql`${id}`),
+              sql`, `,
+            )})
+        `,
+          signal,
+        );
+        const assembled = await attachAgentSessionMessagePartsAsync(
+          sqlite,
+          rows.map(fromAgentMessageViewSqlRow),
+          FULL_MESSAGE_PARTS,
+          signal,
+        );
+        const byId = new Map(assembled.map((row) => [row.id, row]));
+        for (const id of batchIds) {
+          const row = byId.get(id);
+          if (row) history.push(toRuntimeMessageView(row));
+        }
+      }
+      const includeReferencedFiles = options?.includeReferencedFiles !== false;
+      return {
+        anchorFound,
+        hasMessages: anchor !== undefined || orderedNodes.length > 0,
+        history,
+        referencedFileEntryIds: includeReferencedFiles
+          ? await this.listReferencedFileEntryIdsWithSqlite(sqlite, sessionId, through, signal)
+          : [],
+      };
+    }, options?.signal);
   }
 
-  async listReferencedFileEntryIds(sessionId: string, through?: string | null) {
+  async listReferencedFileEntryIds(
+    sessionId: string,
+    through?: string | null,
+    signal?: AbortSignal,
+  ) {
+    return this.dbService.withRead(
+      (sqlite) => this.listReferencedFileEntryIdsWithSqlite(sqlite, sessionId, through, signal),
+      signal,
+    );
+  }
+
+  private async listReferencedFileEntryIdsWithSqlite(
+    sqlite: SQLiteDatabase,
+    sessionId: string,
+    through?: string | null,
+    signal?: AbortSignal,
+  ) {
     const fileRows = await readSqliteRows<{ fileEntryId: unknown }>(
-      this.dbService.getSqlite(),
+      sqlite,
       sql`
-        SELECT DISTINCT json_extract(part.value, '$.fileEntryId') AS "fileEntryId"
-        FROM agent_session_message AS message,
-             json_each(json_extract(message.data, '$.parts')) AS part
-        WHERE message.session_id = ${sessionId}
-          AND message.id IN (${messagePathIdsSql(sessionId, through)})
-          AND json_extract(part.value, '$.type') = 'file'
+        WITH path AS MATERIALIZED (${messagePathRowsSql(sessionId, through)})
+        SELECT DISTINCT json_extract(${validMessagePartPayload}, '$.fileEntryId') AS "fileEntryId"
+        FROM agent_session_message_part AS part INDEXED BY agent_session_message_part_session_type_msg_idx
+        JOIN path ON path.id = part.message_id
+        CROSS JOIN agent_session_message AS message ON message.id = part.message_id
+        WHERE part.session_id = ${sessionId} AND part.type = 'file'
+          AND message.session_id = ${sessionId}
       `,
+      signal,
     );
     return fileRows
       .flatMap(({ fileEntryId }) => (typeof fileEntryId === 'string' ? [fileEntryId] : []))
@@ -935,28 +1324,35 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
   /** Receipts across the history, without materializing its messages. */
   async loadSkillActivations(sessionId: string, through?: string | null) {
     const onPath = sql`message.id IN (${messagePathIdsSql(sessionId, through)})`;
-    const skillRows = await readSqliteRows<{ messageId: string; activation: string }>(
-      this.dbService.getSqlite(),
-      sql`
+    const skillRows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows<{ messageId: string; activation: string }>(
+        sqlite,
+        sql`
+        WITH message_order AS MATERIALIZED (${messageTreeDepthsSql(sessionId)})
         SELECT messageId, activation FROM (
-        SELECT message.id AS "messageId", message.created_at AS createdAt, part.key AS partIndex,
-               0 AS receiptIndex, json_extract(part.value, '$.output.value.activation') AS activation
-        FROM agent_session_message AS message, json_each(json_extract(message.data, '$.parts')) AS part
+        SELECT message.id AS "messageId", message_order.depth AS depth, part.seq AS partIndex,
+               0 AS receiptIndex, json_extract(${validMessagePartPayload}, '$.output.value.activation') AS activation
+        FROM agent_session_message AS message
+        JOIN message_order ON message_order.id = message.id
+        JOIN agent_session_message_part AS part ON part.message_id = message.id
         WHERE message.session_id = ${sessionId} AND message.role = 'assistant' AND ${onPath}
-          AND json_extract(part.value, '$.type') = 'dynamic-tool'
-          AND json_extract(part.value, '$.toolRef.source') = 'builtin'
-          AND json_extract(part.value, '$.toolRef.capabilityId') = 'load_skill'
-          AND json_extract(part.value, '$.state') = 'output-available'
-          AND json_extract(part.value, '$.output.value.status') = 'ok'
+          AND part.session_id = ${sessionId} AND part.type = 'dynamic-tool'
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.source') = 'builtin'
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.capabilityId') = 'load_skill'
+          AND json_extract(${validMessagePartPayload}, '$.state') = 'output-available'
+          AND json_extract(${validMessagePartPayload}, '$.output.value.status') = 'ok'
         UNION ALL
-        SELECT message.id AS "messageId", message.created_at AS createdAt, part.key AS partIndex,
+        SELECT message.id AS "messageId", message_order.depth AS depth, part.seq AS partIndex,
                receipt.key AS receiptIndex, receipt.value AS activation
-        FROM agent_session_message AS message, json_each(json_extract(message.data, '$.parts')) AS part,
-             json_each(json_extract(part.value, '$.skillSelections')) AS receipt
+        FROM agent_session_message AS message
+        JOIN message_order ON message_order.id = message.id
+        JOIN agent_session_message_part AS part ON part.message_id = message.id,
+             json_each(json_extract(${validMessagePartPayload}, '$.skillSelections')) AS receipt
         WHERE message.session_id = ${sessionId} AND message.role = 'user' AND ${onPath}
-          AND json_extract(part.value, '$.type') = 'text'
-        ) ORDER BY createdAt, messageId, partIndex, receiptIndex
+          AND part.session_id = ${sessionId} AND part.type = 'text'
+        ) ORDER BY depth, messageId, partIndex, receiptIndex
       `,
+      ),
     );
     return skillRows.flatMap(({ messageId, activation }) => {
       try {
@@ -969,43 +1365,108 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
   }
 
   async loadWorkflowLoads(sessionId: string, through?: string | null) {
-    const rows = await readSqliteRows<{ workflowId: unknown }>(
-      this.dbService.getSqlite(),
-      sql`
-        SELECT json_extract(part.value, '$.output.value.workflow_id') AS "workflowId"
-        FROM agent_session_message AS message, json_each(json_extract(message.data, '$.parts')) AS part
+    const rows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows<{ workflowId: unknown }>(
+        sqlite,
+        sql`
+        SELECT json_extract(${validMessagePartPayload}, '$.output.value.workflow_id') AS "workflowId"
+        FROM agent_session_message AS message
+        JOIN agent_session_message_part AS part ON part.message_id = message.id
         WHERE message.session_id = ${sessionId} AND message.role = 'assistant'
           AND message.id IN (${messagePathIdsSql(sessionId, through)})
-          AND json_extract(part.value, '$.type') = 'dynamic-tool'
-          AND json_extract(part.value, '$.toolRef.source') = 'builtin'
-          AND json_extract(part.value, '$.toolRef.capabilityId') = 'load_workflow'
-          AND json_extract(part.value, '$.state') = 'output-available'
-          AND json_extract(part.value, '$.output.value.status') = 'ok'
-        ORDER BY message.created_at, message.id, part.key
+          AND part.session_id = ${sessionId} AND part.type = 'dynamic-tool'
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.source') = 'builtin'
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.capabilityId') = 'load_workflow'
+          AND json_extract(${validMessagePartPayload}, '$.state') = 'output-available'
+          AND json_extract(${validMessagePartPayload}, '$.output.value.status') = 'ok'
+        ORDER BY message.created_at, message.id, part.seq
       `,
+      ),
     );
     return rows.flatMap(({ workflowId }) => (typeof workflowId === 'string' ? [workflowId] : []));
+  }
+
+  async loadDispatchedDesktopSessions(
+    sessionId: string,
+    through?: string | null,
+  ): Promise<DesktopDispatchSessionRef[]> {
+    const rows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows<{
+        connectionId: unknown;
+        sessionId: unknown;
+        draftId: unknown;
+        operationId: unknown;
+      }>(
+        sqlite,
+        sql`
+        SELECT json_extract(${validMessagePartPayload}, '$.output.value.connectionId') AS "connectionId",
+          json_extract(${validMessagePartPayload}, '$.output.value.sessionId') AS "sessionId",
+          json_extract(${validMessagePartPayload}, '$.output.value.draftId') AS "draftId",
+          json_extract(${validMessagePartPayload}, '$.output.value.operationId') AS "operationId"
+        FROM agent_session_message AS message
+        JOIN agent_session_message_part AS part ON part.message_id = message.id
+        WHERE message.session_id = ${sessionId} AND message.role = 'assistant'
+          AND message.id IN (${messagePathIdsSql(sessionId, through)})
+          AND part.session_id = ${sessionId} AND part.type IN ('dynamic-tool', 'tool-desktop_dispatch_task')
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.source') = 'builtin'
+          AND json_extract(${validMessagePartPayload}, '$.toolRef.capabilityId') = 'desktop_dispatch_task'
+          AND json_extract(${validMessagePartPayload}, '$.state') = 'output-available'
+          AND json_type(${validMessagePartPayload}, '$.output.value.connectionId') = 'text'
+          AND json_extract(${validMessagePartPayload}, '$.output.value.localSessionId') = ${sessionId}
+        ORDER BY message.created_at, message.id, part.seq
+      `,
+      ),
+    );
+    const sessions = new Map<string, DesktopDispatchSessionRef>();
+    for (const { connectionId, sessionId, draftId, operationId } of rows) {
+      if (typeof connectionId !== 'string' || !connectionId.trim()) continue;
+      if (typeof sessionId === 'string' && sessionId.trim()) {
+        sessions.set(JSON.stringify([connectionId, 'session', sessionId]), {
+          connectionId,
+          sessionId,
+        });
+      } else if (
+        typeof draftId === 'string' &&
+        draftId.trim() &&
+        typeof operationId === 'string' &&
+        operationId.trim()
+      ) {
+        sessions.set(JSON.stringify([connectionId, 'draft', draftId, operationId]), {
+          connectionId,
+          draftId,
+          operationId,
+        });
+      }
+    }
+    return [...sessions.values()];
   }
 
   async getLatestContextCheckpoint(
     sessionId: string,
     excludeAssistantMessageId?: string,
     through?: string | null,
+    signal?: AbortSignal,
   ) {
-    const [row] = await readSqliteRows<{ assistantMessageId: string; checkpointJson: string }>(
-      this.dbService.getSqlite(),
-      sql`
-        SELECT id AS "assistantMessageId", context_checkpoint AS "checkpointJson"
-        FROM agent_session_message AS message
-        WHERE session_id = ${sessionId}
-          AND message.id IN (${messagePathIdsSql(sessionId, through)})
-          AND role = 'assistant'
-          AND status = 'success'
-          AND context_checkpoint IS NOT NULL
-          ${excludeAssistantMessageId ? sql`AND id != ${excludeAssistantMessageId}` : sql``}
-        ORDER BY created_at DESC, id DESC
+    const [row] = await this.dbService.withRead(
+      (sqlite) =>
+        readSqliteRows<{ assistantMessageId: string; checkpointJson: string }>(
+          sqlite,
+          sql`
+        WITH path AS MATERIALIZED (${messagePathRowsSql(sessionId, through)})
+        SELECT message.id AS "assistantMessageId", message.context_checkpoint AS "checkpointJson"
+        FROM path
+        JOIN agent_session_message AS message ON message.id = path.id
+        WHERE message.session_id = ${sessionId}
+          AND message.role = 'assistant'
+          AND message.status = 'success'
+          AND message.context_checkpoint IS NOT NULL
+          ${excludeAssistantMessageId ? sql`AND message.id != ${excludeAssistantMessageId}` : sql``}
+        ORDER BY path.distance ASC, message.id DESC
         LIMIT 1
       `,
+          signal,
+        ),
+      signal,
     );
     if (!row) {
       return null;
@@ -1039,6 +1500,42 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
     );
   }
 
+  async saveCompletedMessageParts(input: SaveCompletedMessagePartsInput): Promise<void> {
+    const { sessionId, messageId, turnId, entries, updatedAt } = input;
+    if (entries.length === 0) return;
+    await this.dbService.withWriteTx(async (tx) => {
+      const message = agentSessionMessageTable;
+      const [existing] = await tx
+        .select({
+          id: message.id,
+          sessionId: message.sessionId,
+          role: message.role,
+          status: message.status,
+          turnId: message.turnId,
+        })
+        .from(message)
+        .where(and(eq(message.id, messageId), eq(message.sessionId, sessionId)))
+        .limit(1);
+      if (
+        existing?.role !== 'assistant' ||
+        existing.turnId !== turnId ||
+        (existing.status !== 'pending' && existing.status !== 'streaming')
+      )
+        return;
+
+      await writeAgentSessionMessagePartsByIdTx(tx, {
+        sessionId: existing.sessionId,
+        messageId: existing.id,
+        parts: entries.map(({ part }) => part),
+        seqs: entries.map(({ seq }) => seq),
+        timestampMs: updatedAt,
+        replace: false,
+        matchLogicalIds: true,
+        updateSearchableText: false,
+      });
+    });
+  }
+
   async finalizeAssistantMessage(input: FinalizeAssistantMessageInput): Promise<AgentMessageView> {
     const message = await this.dbService.withWriteTx(async (tx) => {
       const [existing] = await tx
@@ -1056,7 +1553,7 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       }
       if (input.turnId !== undefined && existing.turnId !== input.turnId)
         throw new Error('Cannot finalize a replaced execution.');
-      const data = { ...existing.data, parts: input.parts };
+      const data = { ...existing.data };
       if (input.status === 'success' && data.translations) {
         const text = messageTranslationText(input.parts);
         if (!text || data.translations.sourceHash !== sha256HexOfText(text))
@@ -1067,7 +1564,6 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
         .set({
           status: input.status,
           data,
-          searchableText: toSearchableText(input.parts),
           stats: finalizeMessageStats(existing.stats, input),
           error: input.error,
           contextCheckpoint: input.status === 'success' ? input.contextCheckpoint : null,
@@ -1077,6 +1573,12 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
       if (!row) {
         throw new Error(`Cannot finalize an unknown message: ${input.assistantMessageId}`);
       }
+      await writeAgentSessionMessagePartsTx(tx, {
+        sessionId: existing.sessionId,
+        messageId: row.id,
+        parts: input.parts,
+        timestampMs: row.updatedAt,
+      });
       await tx
         .update(agentSessionTable)
         .set({
@@ -1084,12 +1586,24 @@ export class SqliteAgentSessionStore extends BaseService implements AgentSession
             ${agentSessionTable.lastActivityAt},
             ${input.runtimeStats.runtimeTiming.completedAt}
           )`,
+          updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
         })
         .where(eq(agentSessionTable.id, existing.sessionId));
-      return toAgentMessageView(row);
+      return toRuntimeMessageView({ ...row, parts: input.parts });
     });
     publishDataApiChanges(['/agent-sessions', `/agent-sessions/${message.sessionId}`]);
     return message;
+  }
+}
+
+function toRuntimeMessageView(row: AgentMessageViewRow): AgentMessageView {
+  try {
+    return toAgentMessageView(row);
+  } catch (error) {
+    if (!(error instanceof ZodError)) throw error;
+    throw new RuntimeCorruptLaneError('Stored agent message failed schema validation.', {
+      cause: error,
+    });
   }
 }
 
@@ -1123,7 +1637,9 @@ async function clearCheckpointsFrom(
   sessionId: string,
   firstRow: { createdAt: number; id: string },
 ) {
+  const order = messageTreeOrder(tx, sessionId);
   await tx
+    .with(order)
     .update(agentSessionMessageTable)
     .set({ contextCheckpoint: null })
     .where(
@@ -1132,12 +1648,59 @@ async function clearCheckpointsFrom(
         isNotNull(agentSessionMessageTable.contextCheckpoint),
         sql`NOT EXISTS (
           SELECT 1 FROM agent_session_message AS anchor
+          JOIN message_order ON message_order.message_order_id = anchor.id
           WHERE anchor.session_id = ${sessionId}
             AND anchor.turn_id = json_extract(${agentSessionMessageTable.contextCheckpoint}, '$.anchorTurnId')
-            AND (anchor.created_at < ${firstRow.createdAt}
-              OR (anchor.created_at = ${firstRow.createdAt} AND anchor.id < ${firstRow.id})))`,
+            AND message_order.message_order_depth < (SELECT message_order_depth FROM message_order WHERE message_order_id = ${firstRow.id}))`,
       ),
     );
+}
+
+/** Sync and reservation share the write queue, so a prepared model must still be allowed here. */
+async function assertReservationModelsAllowed(
+  tx: Database,
+  input: Pick<ReserveSubmissionInput, 'sessionId' | 'modelId' | 'additionalReplies'> &
+    Pick<Partial<ReserveInitialSubmissionInput>, 'agentId' | 'sessionModelId'>,
+): Promise<void> {
+  const owner = input.agentId
+    ? eq(agentTable.id, input.agentId)
+    : inArray(
+        agentTable.id,
+        tx
+          .select({ id: agentSessionTable.agentId })
+          .from(agentSessionTable)
+          .where(eq(agentSessionTable.id, input.sessionId)),
+      );
+  const [agent] = await tx
+    .select({
+      managedRemoteId: agentTable.managedRemoteId,
+      allowedModelIds: agentTable.allowedModelIds,
+    })
+    .from(agentTable)
+    .where(and(owner, isNull(agentTable.deletedAt)))
+    .limit(1);
+  if (!agent) {
+    throw new AgentProtocolError({
+      code: 'AGENT_NOT_FOUND',
+      message: 'The Agent no longer exists.',
+      retryable: false,
+    });
+  }
+  const { allowedModelIds } = agentRowPolicy(agent);
+  if (allowedModelIds === null) return;
+  const models = [
+    input.sessionModelId,
+    input.modelId,
+    ...(input.additionalReplies ?? []).map(({ modelId }) => modelId),
+  ];
+  const withdrawn = models.find((modelId) => modelId && !allowedModelIds.includes(modelId));
+  if (withdrawn) {
+    throw new AgentProtocolError({
+      code: 'CAPABILITY_UNSUPPORTED',
+      message: `Model is not in the Agent's allowed pool: ${withdrawn}`,
+      retryable: false,
+    });
+  }
 }
 
 async function insertSubmission(
@@ -1145,20 +1708,29 @@ async function insertSubmission(
   input: ReserveSubmissionInput,
 ): Promise<ReserveSubmissionResult & { reservedAt: number }> {
   const turnId = createOrderedUuid();
+  const answers = [input, ...(input.additionalReplies ?? [])];
+  const positions = await advanceAgentSessionPositionTx(tx, input.sessionId, 1 + answers.length);
   const [userRow] = await tx
     .insert(agentSessionMessageTable)
     .values({
       id: input.userMessageId,
       sessionId: input.sessionId,
       parentId: input.parentMessageId ?? null,
+      pos: positions[0]!,
       turnId,
       role: 'user',
       status: 'success',
-      data: { parts: input.userParts },
+      data: {},
       searchableText: toSearchableText(input.userParts),
     })
     .returning(agentMessageViewColumns);
-  const answers = [input, ...(input.additionalReplies ?? [])];
+  await writeAgentSessionMessagePartsTx(tx, {
+    sessionId: input.sessionId,
+    messageId: userRow.id,
+    parts: input.userParts,
+    timestampMs: userRow.createdAt,
+    updateSearchableText: false,
+  });
   let siblingsGroupId = 0;
   if (answers.length > 1) {
     const [group] = await tx
@@ -1171,18 +1743,20 @@ async function insertSubmission(
   }
   const assistantRows = [];
   // One insert per answer keeps their creation order equal to the requested order.
-  for (const answer of answers) {
+  for (const [index, answer] of answers.entries()) {
     const [row] = await tx
       .insert(agentSessionMessageTable)
       .values({
         id: answer.assistantMessageId,
         sessionId: input.sessionId,
         parentId: userRow.id,
+        pos: positions[index + 1]!,
+        replyId: userRow.id,
         siblingsGroupId,
         turnId,
         role: 'assistant',
         status: 'pending',
-        data: { parts: [] },
+        data: {},
         modelId: answer.modelId,
         inferenceSnapshot: answer.inferenceSnapshot,
       })
@@ -1193,9 +1767,11 @@ async function insertSubmission(
   return {
     reservedAt: assistantRow.createdAt,
     turnId,
-    userMessage: toAgentMessageView(userRow),
-    assistantMessage: toAgentMessageView(assistantRow),
-    additionalAssistantMessages: additionalRows.map(toAgentMessageView),
+    userMessage: toAgentMessageView({ ...userRow, parts: input.userParts }),
+    assistantMessage: toAgentMessageView({ ...assistantRow, parts: [] }),
+    additionalAssistantMessages: additionalRows.map((row) =>
+      toAgentMessageView({ ...row, parts: [] }),
+    ),
   };
 }
 
@@ -1241,6 +1817,9 @@ async function removeTurnRows(
   );
   await tx
     .update(agentSessionTable)
-    .set({ activeNodeId: leaf?.id ?? null })
+    .set({
+      activeNodeId: leaf?.id ?? null,
+      updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt),
+    })
     .where(eq(agentSessionTable.id, sessionId));
 }

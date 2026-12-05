@@ -1,0 +1,395 @@
+import { AccountError } from '@/shared/contracts/account';
+import { CloudAccessError } from '@/shared/contracts/cloud';
+
+import { CloudSession, type CloudIdentity } from '../CloudSession';
+import { cloudSnapshot } from './_cloudFixtures';
+
+const mockRequest = jest.fn();
+jest.mock('@/backend/services/http', () => ({
+  createHttpClient: () => ({ request: mockRequest }),
+  isHttpError: (error: unknown) => error instanceof Error && error.name === 'HttpError',
+}));
+jest.mock('@/backend/utils/defaultAppHeaders', () => ({ defaultAppHeaders: () => ({}) }));
+jest.mock('../cloudDevice', () => ({
+  cloudSignatureHeaders: (
+    _device: unknown,
+    id: string,
+    method: string,
+    path: string,
+    body: string,
+  ) => ({ 'Cherry-Device-ID': id, signatureInput: [method, path, body].join('\n') }),
+}));
+
+function setup(origin = 'https://cloud.example') {
+  const source = {
+    getIdentity: jest.fn(
+      (): CloudIdentity => ({
+        key: 'a',
+        profileId: 'account-a',
+        apiOrigin: origin,
+      }),
+    ),
+    getTokens: jest.fn(async () => ({ accessToken: 'idp-access', idToken: 'idp-id' })),
+    subscribe: () => () => {},
+  };
+  const controller = new AbortController();
+  const session = new CloudSession(
+    origin,
+    source.getIdentity(),
+    source,
+    { publicKey: 'public', machineCode: 'machine', platform: 'ios', sign: () => 'signature' },
+    '0.5.1',
+    controller.signal,
+  );
+  return { session, source, controller };
+}
+const entry = (expiresIn = 3600) => ({
+  data: {
+    token_set: {
+      access_token: 'cloud-access',
+      refresh_token: 'cloud-refresh',
+      session_id: 'session-id',
+      expires_in: expiresIn,
+    },
+    account: cloudSnapshot().account,
+  },
+});
+beforeEach(() => mockRequest.mockReset());
+
+test.each([
+  { retryAfter: undefined, cooldownMs: 30_000 },
+  { retryAfter: 'invalid', cooldownMs: 30_000 },
+  { retryAfter: '5', cooldownMs: 5_000 },
+  { retryAfter: 'Thu, 01 Jan 2026 00:01:00 GMT', cooldownMs: 60_000 },
+])('honors a bounded per-path 429 cooldown for $retryAfter', async ({ retryAfter, cooldownMs }) => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    const { session } = setup();
+    const path = '/api/v1/account';
+    const failure = Object.assign(new Error('Rate limited'), {
+      name: 'HttpError',
+      status: 429,
+      retryAfter,
+    });
+    mockRequest
+      .mockResolvedValueOnce(entry())
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValue({ data: {} });
+    await expect(session.get(path)).rejects.toBe(failure);
+    clock.mockReturnValue(now + cooldownMs - 1);
+    await expect(session.get(path)).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'RATE_LIMITED',
+      retryable: false,
+    });
+    expect(mockRequest).toHaveBeenCalledTimes(2);
+    await expect(session.get('/api/v1/account/plans')).resolves.toEqual({});
+    clock.mockReturnValue(now + cooldownMs);
+    await expect(session.get(path)).resolves.toEqual({});
+    expect(mockRequest).toHaveBeenCalledTimes(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('concurrent reads share device-bound product entry and never send IdP credentials to model routes', async () => {
+  const { session } = setup();
+  mockRequest.mockImplementation(async ({ path }) =>
+    path === '/accounts-portal/v1/enter' ? entry() : { data: {} },
+  );
+  await Promise.all([
+    session.get('/api/v1/account'),
+    session.get('/v1/models?limit=1000&catalog=full'),
+  ]);
+  const requests = mockRequest.mock.calls.map(([request]) => request);
+  expect(requests.filter((request) => request.path === '/accounts-portal/v1/enter')).toEqual([
+    expect.objectContaining({
+      redirect: 'error',
+      headers: expect.objectContaining({ authorization: 'Bearer idp-access' }),
+      body: expect.objectContaining({
+        id_token: 'idp-id',
+        profile: 'account-a',
+        device_public_key: 'public',
+        machine_code: 'machine',
+        platform: 'ios',
+        client_version: '0.5.1',
+      }),
+    }),
+  ]);
+  expect(requests.filter((request) => request.method === 'GET')).toEqual([
+    expect.objectContaining({
+      headers: expect.objectContaining({
+        authorization: 'Bearer cloud-access',
+        'Cherry-Device-ID': 'device-id',
+      }),
+    }),
+    expect.objectContaining({
+      headers: expect.objectContaining({
+        authorization: 'Bearer cloud-access',
+        'Cherry-Device-ID': 'device-id',
+      }),
+    }),
+  ]);
+});
+
+test('rotation signs exact refresh JSON without a bearer header', async () => {
+  const { session } = setup();
+  mockRequest.mockResolvedValueOnce(entry(1));
+  await session.headers('GET', '/v1/models?limit=1000&catalog=full');
+  mockRequest.mockResolvedValueOnce({
+    data: { token_set: { ...entry().data.token_set, access_token: 'rotated-access' } },
+  });
+  expect(await session.headers('GET', '/v1/models?limit=1000&catalog=full')).toMatchObject({
+    authorization: 'Bearer rotated-access',
+  });
+  const request = mockRequest.mock.calls[1][0];
+  expect(request.path).toBe('/api/v1/product-sessions/refresh');
+  expect(request.headers).not.toHaveProperty('authorization');
+  expect(request.headers.signatureInput).toBe(`POST\n${request.path}\n${request.body}`);
+  expect(JSON.parse(request.body)).toEqual({
+    session_id: 'session-id',
+    refresh_token: 'cloud-refresh',
+  });
+});
+
+test('signs the AMD entry POST with zero body bytes and the Product Session', async () => {
+  const { session } = setup();
+  mockRequest.mockResolvedValueOnce(entry()).mockResolvedValueOnce({ data: {} });
+  const path = '/api/v1/amd/desktop/entry';
+  await session.postEmpty(path);
+  const request = mockRequest.mock.calls[1][0];
+  expect(request).toMatchObject({
+    method: 'POST',
+    path,
+    redirect: 'error',
+    credentials: 'omit',
+    headers: { authorization: 'Bearer cloud-access', signatureInput: `POST\n${path}\n` },
+  });
+  expect(request).not.toHaveProperty('body');
+});
+
+test('a late product-entry response cannot reopen an account after replacement', async () => {
+  const { session, source } = setup();
+  let resolve!: (value: ReturnType<typeof entry>) => void;
+  mockRequest.mockImplementation(
+    () =>
+      new Promise((done) => {
+        resolve = done;
+      }),
+  );
+  const pending = session.headers('GET', '/v1/models?limit=1000&catalog=full');
+  await Promise.resolve();
+  source.getIdentity.mockReturnValue({ ...source.getIdentity(), key: 'b', profileId: 'account-b' });
+  resolve(entry());
+  await expect(pending).rejects.toMatchObject({ code: 'cloud_signed_out' });
+});
+
+test.each([{ apiOrigin: 'https://replacement.example' }])(
+  'a service address change invalidates a session even when the source identity key is unchanged: %j',
+  async (service) => {
+    const { session, source } = setup();
+    source.getIdentity.mockReturnValue({ ...source.getIdentity(), ...service });
+    await expect(session.get('/v1/models?limit=1000&catalog=full')).rejects.toMatchObject({
+      code: 'cloud_signed_out',
+    });
+    expect(mockRequest).not.toHaveBeenCalled();
+  },
+);
+
+test.each(['SESSION_EXPIRED', 'REAUTH_REQUIRED', 'REQUEST_REPLAYED'])(
+  'recovers %s once and signs the same catalog target again',
+  async (code) => {
+    const { session } = setup();
+    const path = '/v1/models?limit=1000&catalog=full';
+    const failure = Object.assign(new Error(code), {
+      name: 'HttpError',
+      status: code === 'REQUEST_REPLAYED' ? 409 : 401,
+      code,
+    });
+    mockRequest.mockResolvedValueOnce(entry()).mockRejectedValueOnce(failure);
+    if (code !== 'REQUEST_REPLAYED') mockRequest.mockResolvedValueOnce(entry());
+    mockRequest.mockResolvedValueOnce({ data: { data: [] } });
+    await expect(session.get(path)).resolves.toEqual({ data: [] });
+    const calls = mockRequest.mock.calls.map(([request]) => request);
+    expect(calls.filter((request) => request.path === path)).toHaveLength(2);
+    if (code === 'SESSION_EXPIRED') expect(calls[2].path).toBe('/api/v1/product-sessions/refresh');
+    if (code === 'REAUTH_REQUIRED') expect(calls[2].path).toBe('/accounts-portal/v1/enter');
+  },
+);
+
+test('falls back to device entry when refresh returns 401, except for disabled accounts', async () => {
+  const { session } = setup();
+  mockRequest
+    .mockResolvedValueOnce(entry(1))
+    .mockRejectedValueOnce(
+      Object.assign(new Error('SESSION_EXPIRED'), {
+        name: 'HttpError',
+        status: 401,
+        code: 'SESSION_EXPIRED',
+      }),
+    )
+    .mockResolvedValueOnce(entry(3600));
+  await session.headers('GET', '/api/v1/account');
+  await expect(session.headers('GET', '/api/v1/account')).resolves.toMatchObject({
+    authorization: 'Bearer cloud-access',
+  });
+  expect(mockRequest.mock.calls.map(([request]) => request.path)).toEqual([
+    '/accounts-portal/v1/enter',
+    '/api/v1/product-sessions/refresh',
+    '/accounts-portal/v1/enter',
+  ]);
+
+  const disabled = setup();
+  mockRequest.mockReset();
+  mockRequest.mockResolvedValueOnce(entry(1)).mockRejectedValueOnce(
+    Object.assign(new Error('ACCOUNT_DISABLED'), {
+      name: 'HttpError',
+      status: 401,
+      code: 'ACCOUNT_DISABLED',
+    }),
+  );
+  await disabled.session.headers('GET', '/api/v1/account');
+  await expect(disabled.session.headers('GET', '/api/v1/account')).rejects.toMatchObject({
+    status: 401,
+    code: 'ACCOUNT_DISABLED',
+  });
+  expect(mockRequest.mock.calls.map(([request]) => request.path)).toEqual([
+    '/accounts-portal/v1/enter',
+    '/api/v1/product-sessions/refresh',
+  ]);
+});
+
+const officialOrigin = 'https://cherry-studio-relay.cherryai.com';
+const cloudOrigin = 'https://cloud.cherryai.com';
+const grantPath = '/api/v1/relay/grants';
+const grantResponse = (
+  grant: string,
+  audience = officialOrigin,
+  expiresAt = Date.now() + 120_000,
+) => ({
+  data: {
+    grant_type: 'cherry-relay-grant/v1',
+    grant,
+    audience,
+    expires_at: new Date(expiresAt).toISOString(),
+  },
+});
+
+test('signs the empty official Relay request and coalesces grant issuance and replacement', async () => {
+  const { session, controller } = setup(cloudOrigin);
+  mockRequest
+    .mockResolvedValueOnce(entry())
+    .mockResolvedValueOnce(grantResponse('first.signature'))
+    .mockResolvedValueOnce(grantResponse('second.signature'));
+
+  const request = () => session.getRelayGrant(officialOrigin);
+  await expect(Promise.all([request(), request(), request()])).resolves.toEqual(
+    Array.from({ length: 3 }, () => ({ value: 'first.signature', signal: controller.signal })),
+  );
+  expect(mockRequest).toHaveBeenCalledTimes(2);
+  expect(mockRequest.mock.calls[1][0]).toMatchObject({
+    method: 'POST',
+    path: grantPath,
+    headers: {
+      authorization: 'Bearer cloud-access',
+      signatureInput: `POST\n${grantPath}\n`,
+    },
+    redirect: 'error',
+    credentials: 'omit',
+  });
+  expect(mockRequest.mock.calls[1][0]).not.toHaveProperty('body');
+
+  const replace = () => session.getRelayGrant(officialOrigin, 'first.signature');
+  await expect(Promise.all([replace(), replace()])).resolves.toEqual(
+    Array.from({ length: 2 }, () => ({ value: 'second.signature', signal: controller.signal })),
+  );
+  await expect(request()).resolves.toMatchObject({ value: 'second.signature' });
+  expect(mockRequest).toHaveBeenCalledTimes(3);
+});
+
+test('refreshes a near-expiry Relay grant and rejects a late answer after sign-out', async () => {
+  const { session, controller } = setup(cloudOrigin);
+  const firstExpiry = Date.now() + 1000;
+  mockRequest
+    .mockResolvedValueOnce(entry())
+    .mockResolvedValueOnce(grantResponse('expiring.signature', officialOrigin, firstExpiry));
+  let reply!: (response: ReturnType<typeof grantResponse>) => void;
+  let started!: () => void;
+  const startedRequest = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  mockRequest.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        reply = resolve;
+        started();
+      }),
+  );
+  await expect(session.getRelayGrant(officialOrigin)).resolves.toMatchObject({
+    value: 'expiring.signature',
+  });
+  const pending = session.getRelayGrant(officialOrigin);
+  await startedRequest;
+  controller.abort();
+  reply(grantResponse('late.signature'));
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+test('rejects wrong-region and invalid grant responses before exposing a credential', async () => {
+  const { session } = setup(cloudOrigin);
+  await expect(
+    session.getRelayGrant('https://cherry-studio-relay.cherryai.com.cn'),
+  ).rejects.toMatchObject({
+    reason: 'relay-region-mismatch',
+    retryable: false,
+  });
+  expect(mockRequest).not.toHaveBeenCalled();
+  mockRequest
+    .mockResolvedValueOnce(entry())
+    .mockResolvedValueOnce(grantResponse('first.signature', 'https://other.example'));
+  await expect(session.getRelayGrant(officialOrigin)).rejects.toMatchObject({
+    reason: 'relay-unavailable',
+  });
+  mockRequest.mockRejectedValueOnce(
+    Object.assign(new Error('Denied'), {
+      name: 'HttpError',
+      status: 403,
+      code: 'ENTITLEMENT_INACTIVE',
+    }),
+  );
+  await expect(session.getRelayGrant(officialOrigin)).rejects.toMatchObject({
+    reason: 'relay-entitlement-required',
+    retryable: false,
+  });
+});
+
+test.each([
+  new AccountError('rejected'),
+  new CloudAccessError('signed_out'),
+  Object.assign(new Error('Signed out'), { name: 'AccountsPortalError', code: 'signed_out' }),
+  Object.assign(new Error('Unauthorized'), { name: 'AccountsPortalError', status: 401 }),
+  Object.assign(new Error('Forbidden'), { name: 'AccountsPortalError', status: 403 }),
+])('requires sign-in when portal token retrieval rejects with %s', async (error) => {
+  const { session, source } = setup(cloudOrigin);
+  source.getTokens.mockRejectedValueOnce(error);
+  await expect(session.getRelayGrant(officialOrigin)).rejects.toMatchObject({
+    reason: 'relay-sign-in-required',
+    retryable: false,
+  });
+  expect(mockRequest).not.toHaveBeenCalled();
+});
+
+test('keeps portal transport failures retryable', async () => {
+  const { session, source } = setup(cloudOrigin);
+  source.getTokens.mockRejectedValueOnce(
+    Object.assign(new Error('Offline'), {
+      name: 'AccountsPortalError',
+      code: 'network_error',
+    }),
+  );
+  await expect(session.getRelayGrant(officialOrigin)).rejects.toMatchObject({
+    reason: 'relay-unavailable',
+    retryable: true,
+  });
+});

@@ -1,17 +1,30 @@
 import { Pressable, type GestureResponderEvent } from 'react-native';
 
+import { useLocked } from '../locked/locked-context';
+import { LockedTrigger } from '../locked/locked-trigger';
 import { SwitchIndicator } from './switch-indicator';
 import type { SwitchProps } from './switch.types';
 
 export function Switch({
   accessibilityLabel,
   disabled = false,
+  locked,
   onValueChange,
+  recyclingKey,
   size = 'default',
   style,
   testID,
   value,
 }: SwitchProps) {
+  const isLocked = useLocked(locked);
+  if (isLocked) {
+    return (
+      <LockedTrigger accessibilityLabel={accessibilityLabel} testID={testID}>
+        <SwitchIndicator locked testID={testID ? `${testID}-indicator` : undefined} value={value} />
+      </LockedTrigger>
+    );
+  }
+
   const handlePress = (event: GestureResponderEvent) => {
     event.stopPropagation();
     onValueChange(!value);
@@ -29,6 +42,7 @@ export function Switch({
     >
       <SwitchIndicator
         disabled={disabled}
+        recyclingKey={recyclingKey}
         size={size}
         style={style}
         testID={testID ? `${testID}-indicator` : undefined}

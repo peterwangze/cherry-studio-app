@@ -1,8 +1,19 @@
 import { MobileRegistryLoader } from '@/backend/data/services/MobileRegistryLoader';
+import type { NetworkRegion } from '@/backend/services/region';
 import { ProviderSetupError } from '@/shared/contracts';
 import type { ApiKeyEntry, Provider } from '@/shared/data/types/provider';
 
 import { createProvidersModule, type ProvidersModuleDependencies } from '../createProvidersModule';
+
+let mockDeviceRegion: string | null = 'CN';
+
+jest.mock('expo-localization', () => ({
+  getLocales: () => [{ languageTag: 'zh-CN', regionCode: mockDeviceRegion }],
+}));
+
+beforeEach(() => {
+  mockDeviceRegion = 'CN';
+});
 
 function subject() {
   let provider = {
@@ -14,6 +25,7 @@ function subject() {
     endpointConfigs: { 'openai-chat-completions': { baseUrl: 'https://example.test/v1' } },
   } as Provider;
   const dependencies: ProvidersModuleDependencies = {
+    getRegion: jest.fn(async () => 'GLOBAL'),
     accounts: {
       getStatus: jest.fn(),
       begin: jest.fn(),
@@ -55,6 +67,114 @@ function subject() {
 }
 
 describe('explicit provider activation', () => {
+  it.each([
+    { region: 'CN' as NetworkRegion | null, deviceRegion: 'US', expected: ['deepseek'] },
+    {
+      region: 'GLOBAL' as NetworkRegion | null,
+      deviceRegion: 'CN',
+      expected: ['deepseek', 'openai'],
+    },
+    { region: null, deviceRegion: 'CN', expected: ['deepseek'] },
+    { region: null, deviceRegion: 'US', expected: ['deepseek', 'openai'] },
+    { region: null, deviceRegion: null, expected: ['deepseek'] },
+  ])(
+    'selects discovery from IP region $region and device region $deviceRegion',
+    async ({ region, deviceRegion, expected }) => {
+      const { dependencies } = subject();
+      dependencies.getRegion = async () => region;
+      mockDeviceRegion = deviceRegion;
+      dependencies.catalog.list = () =>
+        [
+          { id: 'deepseek', name: 'DeepSeek', availableInEditions: ['global', 'cn'] },
+          { id: 'openai', name: 'OpenAI', availableInEditions: ['global'] },
+        ] as ReturnType<ProvidersModuleDependencies['catalog']['list']>;
+      jest.mocked(dependencies.providers.list).mockResolvedValue([]);
+      const entries = await createProvidersModule(dependencies).listCatalog();
+      expect(entries.map((entry) => entry.id)).toEqual(expected);
+      expect(entries.every((entry) => entry.isRecommended)).toBe(true);
+    },
+  );
+
+  it('keeps overseas discovery and imports available when detection leaves the region unknown', async () => {
+    mockDeviceRegion = 'US';
+    const { dependencies } = subject();
+    dependencies.getRegion = async () => null;
+    const loader = new MobileRegistryLoader();
+    dependencies.catalog = {
+      isExcluded: (id) => loader.isProviderExcludedFromCatalog(id),
+      list: () => loader.loadProviders(),
+    };
+    jest.mocked(dependencies.providers.list).mockResolvedValue([]);
+    const backend = createProvidersModule(dependencies);
+    const ids = (await backend.listCatalog()).map((entry) => entry.id);
+    expect(ids).toEqual(expect.arrayContaining(['openai', 'anthropic', 'gemini']));
+
+    for (const id of ['openai', 'anthropic', 'gemini']) {
+      const installed = { id, name: id, isEnabled: false } as Provider;
+      jest.mocked(dependencies.providers.create).mockResolvedValueOnce(installed);
+      await expect(backend.importPreset(id)).resolves.toBe(installed);
+    }
+  });
+
+  it('exposes and imports international presets after detection changes to an overseas VPN exit', async () => {
+    const { dependencies } = subject();
+    jest.mocked(dependencies.getRegion).mockResolvedValueOnce('CN').mockResolvedValue('GLOBAL');
+    dependencies.catalog.list = () =>
+      [
+        { id: 'deepseek', name: 'DeepSeek', availableInEditions: ['global', 'cn'] },
+        { id: 'openai', name: 'OpenAI', availableInEditions: ['global'] },
+      ] as ReturnType<ProvidersModuleDependencies['catalog']['list']>;
+    jest.mocked(dependencies.providers.list).mockResolvedValue([]);
+    const installed = { id: 'openai', name: 'OpenAI', isEnabled: false } as Provider;
+    jest.mocked(dependencies.providers.create).mockResolvedValue(installed);
+    const backend = createProvidersModule(dependencies);
+
+    expect((await backend.listCatalog()).map((entry) => entry.id)).toEqual(['deepseek']);
+    expect((await backend.listCatalog()).map((entry) => entry.id)).toEqual(['deepseek', 'openai']);
+    await expect(backend.importPreset('openai')).resolves.toBe(installed);
+  });
+
+  it('admits Kimi Code in China while retaining regional hiding for global-only presets', async () => {
+    const { dependencies } = subject();
+    dependencies.getRegion = async () => 'CN';
+    const loader = new MobileRegistryLoader();
+    dependencies.catalog = {
+      isExcluded: (id) => loader.isProviderExcludedFromCatalog(id),
+      list: () => loader.loadProviders(),
+    };
+    jest.mocked(dependencies.providers.list).mockResolvedValue([]);
+    const ids = (await createProvidersModule(dependencies).listCatalog()).map((entry) => entry.id);
+    expect(ids).toContain('kimi-coding');
+    expect(ids).not.toContain('openai');
+    expect(ids).not.toContain('github');
+  });
+
+  it('keeps an installed international provider usable after moving to China', async () => {
+    const { dependencies } = subject();
+    dependencies.getRegion = async () => 'CN';
+    const installed = { id: 'openai', name: 'Saved OpenAI', isEnabled: true } as Provider;
+    jest.mocked(dependencies.providers.find).mockResolvedValue(installed);
+    const backend = createProvidersModule(dependencies);
+    await expect(backend.importPreset('openai')).resolves.toBe(installed);
+    expect(dependencies.providers.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['CN', null] as const)(
+    'rejects a new international preset for region %s without writing provider data',
+    async (region) => {
+      const { dependencies } = subject();
+      dependencies.getRegion = async () => region;
+      dependencies.catalog.list = () =>
+        [{ id: 'openai', name: 'OpenAI', availableInEditions: ['global'] }] as ReturnType<
+          ProvidersModuleDependencies['catalog']['list']
+        >;
+      await expect(createProvidersModule(dependencies).importPreset('openai')).rejects.toThrow(
+        'unavailable',
+      );
+      expect(dependencies.providers.create).not.toHaveBeenCalled();
+    },
+  );
+
   it('marks only enabled providers as enabled in the catalog', async () => {
     const { dependencies } = subject();
     dependencies.catalog.list = () =>

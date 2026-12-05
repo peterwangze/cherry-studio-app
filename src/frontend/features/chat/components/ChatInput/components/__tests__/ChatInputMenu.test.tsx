@@ -1,0 +1,301 @@
+import type { ReactNode } from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+
+import type { ChatRouteParamsInput } from '@/frontend/appShell/navigation/chat';
+
+import { ChatInputMenu } from '../ChatInputMenu';
+
+let mockParams: ChatRouteParamsInput;
+const mockPush = jest.fn();
+const mockSetParams = jest.fn();
+const mockFocus = jest.fn();
+const mockCamera = jest.fn();
+const mockPhotos = jest.fn();
+const mockUpload = jest.fn();
+const mockReplaceInput = jest.fn(async (present: () => void) => present());
+
+jest.mock('expo-router', () => ({
+  useIsFocused: () => true,
+  useLocalSearchParams: () => mockParams,
+  useRouter: () => ({ push: mockPush, setParams: mockSetParams }),
+}));
+jest.mock('@/frontend/appShell/navigation/chat', () =>
+  jest.requireActual('@/frontend/appShell/navigation/chat/chatRoute'),
+);
+jest.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+jest.mock('@cherrystudio/ui/components', () => ({
+  BottomSheet: ({ children, open, ...props }: { children: ReactNode; open: boolean }) =>
+    jest.requireActual('react').createElement('Sheet', { ...props, open }, open ? children : null),
+  Composer: {
+    Action: (props: object) => jest.requireActual('react').createElement('Action', props),
+  },
+  Image: () => null,
+  useToast: () => ({ toast: { show: jest.fn() } }),
+}));
+jest.mock('@/frontend/components/Composer', () => ({
+  useComposerMeta: () => ({ inputRef: { current: { focus: mockFocus } } }),
+  useComposerPresentationActions: () => ({ runInputReplacement: mockReplaceInput }),
+  useComposerMediaActions: () => ({ openCamera: mockCamera, openPhotoLibrary: mockPhotos }),
+  useComposerDocumentPicker: () => mockUpload,
+}));
+const mockUseFileWorkspace = jest.fn((..._args: unknown[]) => ({}));
+const mockUsePluginCatalog = jest.fn(() => ({ data: [] }));
+const mockUsePluginConnections = jest.fn(() => ({ data: [] }));
+const mockUseChatInputMcpPrompts = jest.fn((..._args: unknown[]) => []);
+
+jest.mock('@/frontend/hooks/file', () => ({
+  useFileWorkspace: (...args: unknown[]) => mockUseFileWorkspace(...args),
+}));
+jest.mock('@/frontend/hooks/mcp/useMcpIcon', () => ({ useMcpIcon: () => undefined }));
+jest.mock('@/frontend/hooks/plugin', () => ({
+  usePluginCatalog: () => mockUsePluginCatalog(),
+  usePluginConnections: () => mockUsePluginConnections(),
+}));
+jest.mock('../../hooks/useChatInputMcpPrompts', () => ({
+  useChatInputMcpPrompts: (...args: unknown[]) => mockUseChatInputMcpPrompts(...args),
+}));
+jest.mock('../ChatInputPluginSheet', () => ({ ChatInputPluginSheet: () => null }));
+jest.mock('../ChatInputPromptSheet', () => ({
+  ChatInputPromptSheet: (props: object) =>
+    jest.requireActual('react').createElement('PromptSheet', props),
+}));
+jest.mock('../ChatInputSkillSheet', () => ({
+  ChatInputSkillSheet: (props: object) =>
+    jest.requireActual('react').createElement('SkillSheet', props),
+}));
+jest.mock('../ChatInputSsh', () => ({
+  ChatInputSshSheet: (props: object) =>
+    jest.requireActual('react').createElement('SshSheet', props),
+}));
+jest.mock('../FilePickerBottomSheet', () => ({
+  FilePickerBottomSheet: (props: object) =>
+    jest.requireActual('react').createElement('FilePickerSheet', props),
+}));
+jest.mock('../../../FileWorkspaceSheet', () => ({
+  FileWorkspaceSheet: (props: object) =>
+    jest.requireActual('react').createElement('WorkspaceSheet', props),
+}));
+
+let renderer: ReactTestRenderer;
+const menu = () => renderer.root.findByType('Sheet' as never).props;
+const trigger = () => renderer.root.findByType('Action' as never).props;
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockParams = { agentId: 'agent-b' };
+  mockReplaceInput.mockImplementation(async (present) => present());
+  mockCamera.mockResolvedValue(undefined);
+});
+afterEach(() => act(() => renderer.unmount()));
+
+async function mount(media: 'all' | 'images' = 'all') {
+  await act(async () => {
+    renderer = create(
+      <ChatInputMenu
+        agentId="agent-b"
+        enabled
+        media={media}
+        promptAgentId={media === 'all' ? 'agent-b' : undefined}
+        showPlugins={media === 'all'}
+        skillAgentId="agent-b"
+      />,
+    );
+  });
+}
+
+test.each([{ agentId: 'agent-b' }, { sessionId: 'session-b' }])(
+  'retains the chat target %j when adding a Skill after both sheets close',
+  async (params) => {
+    mockParams = params;
+    await mount();
+    await act(async () => trigger().onPress());
+    act(() => renderer.root.findByProps({ testID: 'chat-composer-skills' }).props.onPress());
+    act(() => renderer.root.findByType('SkillSheet' as never).props.onAdd());
+    expect(mockPush).not.toHaveBeenCalled();
+    act(() => menu().onClosed());
+    expect(mockPush).not.toHaveBeenCalled();
+    act(() => renderer.root.findByType('SkillSheet' as never).props.onClosed());
+    expect(mockPush).toHaveBeenCalledTimes(1);
+    expect(mockPush).toHaveBeenCalledWith({ pathname: '/skills', params });
+  },
+);
+
+test('keeps workspace selection available in the image-only tools menu', async () => {
+  mockParams = { sessionId: 'image-session' };
+  await mount('images');
+  await act(async () => trigger().onPress());
+  act(() => renderer.root.findByProps({ testID: 'chat-file-workspace' }).props.onPress());
+  const workspace = renderer.root.findByType('WorkspaceSheet' as never).props;
+  expect(workspace.open).toBe(true);
+  expect(workspace.address).toEqual({ sessionId: 'image-session' });
+  act(() => workspace.onClose());
+  expect(menu().open).toBe(true);
+  expect(renderer.root.findAllByType('WorkspaceSheet' as never)).toHaveLength(0);
+});
+
+test('closes an active tool panel when disabled and keeps it closed when enabled again', async () => {
+  await mount();
+  await act(async () => trigger().onPress());
+  act(() => renderer.root.findByProps({ testID: 'chat-composer-skills' }).props.onPress());
+  expect(renderer.root.findByType('SkillSheet' as never).props.open).toBe(true);
+  for (const enabled of [false, true]) {
+    act(() =>
+      renderer.update(
+        <ChatInputMenu agentId="agent-b" enabled={enabled} media="all" skillAgentId="agent-b" />,
+      ),
+    );
+    expect(menu().open).toBe(false);
+    expect(renderer.root.findAllByType('SkillSheet' as never)).toHaveLength(0);
+  }
+});
+
+test('accepts only one nested selection until both sheets have closed', async () => {
+  await mount();
+  await act(async () => trigger().onPress());
+  const openSkills = () =>
+    renderer.root.findByProps({ testID: 'chat-composer-skills' }).props.onPress();
+  const skill = () => renderer.root.findByType('SkillSheet' as never).props;
+  act(() => openSkills());
+  const { onSelect, onClosed } = skill();
+
+  act(() => {
+    expect(onSelect()).toBe(true);
+    expect(onSelect()).toBe(false);
+  });
+  act(() => menu().onClosed());
+  expect(mockFocus).not.toHaveBeenCalled();
+  act(() => onClosed());
+  expect(mockFocus).toHaveBeenCalledTimes(1);
+
+  await act(async () => trigger().onPress());
+  act(() => openSkills());
+  act(() => expect(skill().onSelect()).toBe(true));
+});
+
+test('opens SSH as a child sheet and finishes selection after both sheets close', async () => {
+  const prepareSsh = jest.fn();
+  await act(async () => {
+    renderer = create(
+      <ChatInputMenu enabled media="all" onPickSsh={prepareSsh} sshContextId="draft:ssh-draft" />,
+    );
+  });
+  await act(async () => trigger().onPress());
+  act(() => renderer.root.findByProps({ testID: 'chat-composer-ssh' }).props.onPress());
+  expect(prepareSsh).toHaveBeenCalledTimes(1);
+  const ssh = () => renderer.root.findByType('SshSheet' as never).props;
+  expect(ssh().contextId).toBe('draft:ssh-draft');
+  expect(ssh().open).toBe(true);
+  expect(menu().active).toBe(false);
+  act(() => ssh().onSelect());
+  expect(menu().open).toBe(false);
+  expect(ssh().open).toBe(false);
+  act(() => menu().onClosed());
+  expect(mockFocus).not.toHaveBeenCalled();
+  act(() => ssh().onClosed());
+  expect(mockFocus).toHaveBeenCalledTimes(1);
+});
+
+test('does not reverse a pending close or replay its media action on a later close', async () => {
+  await mount();
+  await act(async () => trigger().onPress());
+  act(() => renderer.root.findByProps({ accessibilityLabel: 'chat.media.camera' }).props.onPress());
+  expect(menu().open).toBe(false);
+  expect(mockCamera).not.toHaveBeenCalled();
+  await act(async () => trigger().onPress());
+  expect(mockReplaceInput).toHaveBeenCalledTimes(1);
+  expect(menu().open).toBe(false);
+  await act(async () => menu().onClosed());
+  expect(mockCamera).toHaveBeenCalledTimes(1);
+  await act(async () => trigger().onPress());
+  expect(menu().open).toBe(true);
+  act(() => menu().onClose());
+  act(() => menu().onClosed());
+  expect(mockCamera).toHaveBeenCalledTimes(1);
+});
+
+test('discards an opening queued before a completed close', async () => {
+  const openings: (() => void)[] = [];
+  mockReplaceInput.mockImplementation(async (present) => {
+    openings.push(present);
+  });
+  await mount();
+  await act(async () => {
+    trigger().onPress();
+    trigger().onPress();
+  });
+  act(() => openings[0]());
+  act(() => renderer.root.findByProps({ accessibilityLabel: 'chat.media.camera' }).props.onPress());
+  await act(async () => menu().onClosed());
+  expect(mockCamera).toHaveBeenCalledTimes(1);
+  act(() => openings[1]());
+  expect(menu().open).toBe(false);
+});
+
+test('defers workspace, MCP prompt, and plugin queries until the tools menu and plugin panel open', async () => {
+  await mount();
+  expect(mockUseFileWorkspace).not.toHaveBeenCalled();
+  expect(mockUseChatInputMcpPrompts).not.toHaveBeenCalled();
+  expect(mockUsePluginCatalog).not.toHaveBeenCalled();
+  expect(mockUsePluginConnections).not.toHaveBeenCalled();
+
+  await act(async () => trigger().onPress());
+  expect(mockUseFileWorkspace).toHaveBeenCalledTimes(1);
+  expect(mockUseChatInputMcpPrompts).toHaveBeenCalledWith('agent-b');
+  expect(mockUsePluginCatalog).not.toHaveBeenCalled();
+  expect(mockUsePluginConnections).not.toHaveBeenCalled();
+
+  act(() => renderer.root.findByProps({ testID: 'chat-composer-plugins' }).props.onPress());
+  expect(mockUsePluginCatalog).toHaveBeenCalledTimes(1);
+  expect(mockUsePluginConnections).toHaveBeenCalledTimes(1);
+});
+
+test('disables media tiles, closes file picker, and blocks prompt files', async () => {
+  mockUseChatInputMcpPrompts.mockReturnValue([
+    {
+      serverId: 'srv-1',
+      serverName: 'Server',
+      prompt: { key: 'p1', title: 'Prompt', arguments: [] },
+    },
+  ] as never);
+  await act(async () => {
+    renderer = create(
+      <ChatInputMenu
+        agentId="agent-b"
+        enabled
+        media="all"
+        mediaDisabled={false}
+        promptAgentId="agent-b"
+        skillAgentId="agent-b"
+      />,
+    );
+  });
+  await act(async () => trigger().onPress());
+  act(() => renderer.root.findByProps({ accessibilityLabel: 'chat.media.file' }).props.onPress());
+  expect(renderer.root.findAllByType('FilePickerSheet' as never)).toHaveLength(1);
+
+  act(() =>
+    renderer.update(
+      <ChatInputMenu
+        agentId="agent-b"
+        enabled
+        media="all"
+        mediaDisabled
+        promptAgentId="agent-b"
+        skillAgentId="agent-b"
+      />,
+    ),
+  );
+  expect(renderer.root.findAllByType('FilePickerSheet' as never)).toHaveLength(0);
+  expect(
+    renderer.root.findByProps({ accessibilityLabel: 'chat.media.camera' }).props.disabled,
+  ).toBe(true);
+  expect(
+    renderer.root.findByProps({ accessibilityLabel: 'chat.media.photos' }).props.disabled,
+  ).toBe(true);
+  expect(renderer.root.findByProps({ accessibilityLabel: 'chat.media.file' }).props.disabled).toBe(
+    true,
+  );
+
+  act(() => renderer.root.findByProps({ testID: 'chat-composer-prompts' }).props.onPress());
+  expect(renderer.root.findByType('PromptSheet' as never).props.allowAttachments).toBe(false);
+});

@@ -3,6 +3,10 @@ import { AiFailureReasonSchema } from '@/shared/contracts/aiFailure';
 import { PluginError } from '@/shared/contracts/plugins';
 import type { TraceContext, TraceSpanStatus } from '@/shared/data/types/trace';
 import { diagnosticIdentifier } from '@/shared/utils/diagnosticIdentifier';
+import {
+  diagnosticProviderCode,
+  readProviderErrorDiagnostics,
+} from '@/shared/utils/providerDiagnostics';
 
 export type TraceAttributes = Record<string, string | number | boolean | undefined>;
 export type TraceEndStatus = Exclude<TraceSpanStatus, 'running'>;
@@ -31,7 +35,13 @@ export type TraceDiagnosticSnapshot = {
   files: { name: string; uri: string; size: number }[];
   metadata: {
     capture: 'metadata';
-    retention: { maxAgeMs: number; maxBytes: number; maxFiles: number };
+    retention: {
+      /** Absent on older snapshots whose limits applied only to the active profile. */
+      scope?: 'installation';
+      maxAgeMs: number;
+      maxBytes: number;
+      maxFiles: number;
+    };
     diagnostics: TraceStorageDiagnostics;
   };
   /** The diagnostic-package owner releases its private snapshot after consuming it. */
@@ -58,7 +68,7 @@ const PLUGIN_REASONS = new Set([
 
 const SENSITIVE_KEY =
   /authorization|cookie|credential|password|secret|api.?key|access.?token|refresh.?token|prompt|input|output|body|header/i;
-const MAX_TRACE_ATTRIBUTES = 24;
+const MAX_TRACE_ATTRIBUTES = 32;
 
 export function sanitizeTraceAttributes(
   attributes: TraceAttributes = {},
@@ -70,7 +80,10 @@ export function sanitizeTraceAttributes(
       continue;
     let safe: string | number | boolean;
     if (typeof value === 'string') {
-      const identifier = diagnosticIdentifier(value);
+      const identifier =
+        key === 'error.provider.code' || key === 'error.provider.type'
+          ? diagnosticProviderCode(value)
+          : diagnosticIdentifier(value);
       if (!identifier) continue;
       safe = identifier;
     } else if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))
@@ -99,6 +112,10 @@ export function traceErrorAttributes(error: unknown): TraceAttributes {
     const context = record(source.context) ?? record(failure?.context);
     const name = wrapper.name ?? source.name ?? failureSource?.name;
     const origin = source.origin ?? failureSource?.layer;
+    const provider = readProviderErrorDiagnostics(
+      context?.responseBody,
+      origin === 'provider' ? source.message : undefined,
+    );
     return sanitizeTraceAttributes({
       'error.type': typeof name === 'string' ? name : undefined,
       'error.code':
@@ -106,6 +123,9 @@ export function traceErrorAttributes(error: unknown): TraceAttributes {
           ? source.code
           : undefined,
       'error.source.code': typeof failureSource?.code === 'string' ? failureSource.code : undefined,
+      'error.provider.code': provider.providerCode,
+      'error.provider.type': provider.providerType,
+      'error.provider.param': provider.parameter,
       'error.product_reason': productReason?.success ? productReason.data : undefined,
       'error.origin': typeof origin === 'string' ? origin : undefined,
       'error.retryable': typeof source.retryable === 'boolean' ? source.retryable : undefined,

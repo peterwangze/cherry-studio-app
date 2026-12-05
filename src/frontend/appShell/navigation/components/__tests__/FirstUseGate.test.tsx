@@ -5,22 +5,31 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import { DataApiProvider } from '@/frontend/data/DataApiProvider';
 import { useLatestAgentSession } from '@/frontend/hooks/agent';
+import { CLOUD_PROVIDER_ID } from '@/shared/contracts/cloud';
+import { LOCAL_PROFILE, setActiveProfile } from '@/shared/data/activeProfile';
 import type { AgentSessionEntity } from '@/shared/data/api/schemas/agentSessions';
 import type { ApiClient } from '@/shared/data/api/types';
+import type { PreferenceSchema } from '@/shared/data/preference';
 
+import { FirstUseAdmissionProvider } from '../../FirstUseAdmission';
 import { FirstUseGate } from '../FirstUseGate';
 
-let mockStatus: 'unseen' | 'skipped' | 'completed' = 'unseen';
+let mockStatus: PreferenceSchema['app.onboarding.status'] = 'unseen';
+const mockSetStatus = jest.fn();
+const mockLoading = jest.fn(() => null);
+jest.mock('@/frontend/appShell/startup/useStartupReadyAfterFrames', () => ({
+  useStartupReadyAfterFrames: () => jest.fn(),
+}));
 
 jest.mock('@/frontend/data', () => ({
   ...jest.requireActual('@/frontend/data/hooks/useDataApi'),
-  usePreference: () => [mockStatus],
+  usePreference: () => [mockStatus, mockSetStatus],
 }));
 jest.mock('@/frontend/hooks/agent', () =>
   jest.requireActual('@/frontend/hooks/agent/useAgentSessions'),
 );
-jest.mock('@cherrystudio/ui/components', () => ({
-  ContentState: { Loading: () => null },
+jest.mock('@cherrystudio/ui/shell', () => ({
+  ContentState: { Error: () => null, Loading: () => mockLoading() },
 }));
 jest.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -62,9 +71,11 @@ describe('first-use admission and chat restoration', () => {
       const tree = (
         <QueryClientProvider client={queryClient}>
           <DataApiProvider dataApi={dataApi}>
-            <FirstUseGate>
-              <ChatRestoreProbe />
-            </FirstUseGate>
+            <FirstUseAdmissionProvider observe>
+              <FirstUseGate>
+                <ChatRestoreProbe />
+              </FirstUseGate>
+            </FirstUseAdmissionProvider>
           </DataApiProvider>
         </QueryClientProvider>
       );
@@ -77,6 +88,7 @@ describe('first-use admission and chat restoration', () => {
   beforeEach(() => {
     jest.resetAllMocks();
     mockStatus = 'unseen';
+    mockSetStatus.mockResolvedValue(undefined);
     latest = undefined;
     chatMountCount = 0;
     chatUnmountCount = 0;
@@ -139,6 +151,67 @@ describe('first-use admission and chat restoration', () => {
       expect(dataApi.get.mock.calls.some(([path]) => path === '/models')).toBe(false);
     },
   );
+
+  it('keeps the pending welcome write covered without rendering loading UI', async () => {
+    const write = Promise.withResolvers<void>();
+    mockSetStatus.mockReturnValueOnce(write.promise);
+    await renderGate();
+
+    expect(mockSetStatus).toHaveBeenCalledWith('welcome', { optimistic: false });
+    expect(renderer?.root.findAllByType(Redirect)).toHaveLength(0);
+    expect(chatMountCount).toBe(0);
+    expect(mockLoading).not.toHaveBeenCalled();
+    await act(async () => write.resolve());
+    expect(renderer?.root.findByType(Redirect).props.href).toBe('/onboarding');
+  });
+
+  it('starts with the welcome stage before asking for privacy or permissions', async () => {
+    await renderGate();
+    expect(renderer?.root.findByType(Redirect).props.href).toBe('/onboarding');
+    expect(mockSetStatus).toHaveBeenCalledWith('welcome', { optimistic: false });
+  });
+
+  it('still prepares a new installation when only SDK subscription models have arrived', async () => {
+    dataApi.get.mockImplementation(
+      async (path) =>
+        (path === '/models'
+          ? [{ id: 'plan-model', providerId: CLOUD_PROVIDER_ID }]
+          : { items: [] }) as never,
+    );
+    await renderGate();
+    expect(renderer?.root.findByType(Redirect).props.href).toBe('/onboarding');
+  });
+
+  it.each(['welcome', 'privacy', 'permissions', 'notifications', 'login', 'pending'] as const)(
+    'resumes the unfinished %s stage inside the dedicated onboarding flow',
+    async (status) => {
+      mockStatus = status;
+      await renderGate();
+      expect(renderer?.root.findByType(Redirect).props.href).toBe('/onboarding');
+      expect(dataApi.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it('admits an enterprise profile without onboarding, whose setup the organization owns', async () => {
+    setActiveProfile({
+      id: 'enterprise-1',
+      identity: {
+        deployment: 'server-1',
+        issuer: 'https://issuer.example',
+        productProfileId: 'profile-1',
+        subject: 'user-1',
+      },
+      address: 'https://enterprise.example',
+    });
+    try {
+      await renderGate();
+    } finally {
+      setActiveProfile(LOCAL_PROFILE);
+    }
+
+    expect(chatMountCount).toBe(1);
+    expect(renderer?.root.findAllByType(Redirect)).toHaveLength(0);
+  });
 
   it('keeps the admitted chat mounted while its latest session refreshes', async () => {
     dataApi.get.mockImplementation(

@@ -14,7 +14,13 @@ import {
   ServicePhase,
 } from '@/backend/core/lifecycle';
 import type { DesktopConnectionService } from '@/backend/data/services/DesktopConnectionService';
-import type { DesktopConnectionsModule, DesktopPairingProgress } from '@/shared/contracts';
+import { isHttpError } from '@/backend/services/http';
+import type {
+  DesktopConnectionsModule,
+  DesktopPairingProgress,
+  ProvidersModule,
+} from '@/shared/contracts';
+import { RelayAdmissionError } from '@/shared/contracts/relayAdmission';
 import { DataApiError, ErrorCode } from '@/shared/data/api/errors';
 import {
   type DesktopImportSelectionsDto,
@@ -91,14 +97,14 @@ const sleep = (ms: number, signal: AbortSignal) =>
 export class DesktopConnectionRuntime extends BaseService implements DesktopConnectionsModule {
   private store: ConnectionStore | undefined;
   private connections?: DesktopConnectionManager;
-  private ensureModelRegistryReady: (() => Promise<void>) | undefined;
+  private ensureModelRegistryReady?: ProvidersModule['ensureRegistryReady'];
   private stopped = false;
   private readonly controllers = new Set<AbortController>();
   private tail: Promise<unknown> = Promise.resolve();
 
   configure(
     store: ConnectionStore,
-    ensureModelRegistryReady: () => Promise<void>,
+    ensureModelRegistryReady: ProvidersModule['ensureRegistryReady'],
     connections: DesktopConnectionManager,
   ): void {
     this.connections = connections;
@@ -114,9 +120,10 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
     return this.run('pair', signal, async (store, signal) => {
       const qr = PairDesktopConnectionSchema.parse(input);
       const endpoints =
-        qr.v === 3
+        qr.v !== 2
           ? qr.endpoints
           : qr.ips.map((host) => ({ host, port: qr.port, security: 'ws' as const }));
+      const relay = qr.v === 4 ? qr.relay : undefined;
       const id = qr.connectionId ?? Crypto.randomUUID();
       const existing = qr.connectionId
         ? await store.getRow(id).catch((error: unknown) => {
@@ -127,7 +134,7 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
         throw desktopError('identity-mismatch', 'This code belongs to a different desktop');
       onProgress?.({ stage: 'connecting' });
       const session = await this.connections!.connectTemporary(
-        { desktopIdentity: qr.desktopIdentity, endpoints },
+        { desktopIdentity: qr.desktopIdentity, endpoints, relay },
         signal,
       ).catch((error: unknown) => {
         throw translate(error);
@@ -146,7 +153,7 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
             onProgress?.({ stage: 'saving' });
             await store.updateStatus(
               id,
-              { grants: authorization.grants, status: 'paired' },
+              { grants: authorization.grants, status: 'paired', ...(relay ? { relay } : {}) },
               signal,
               existing,
             );
@@ -188,6 +195,7 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
                 grants: decision.authorization.grants,
                 id,
                 name: qr.name,
+                relay,
               },
               Boolean(qr.connectionId),
               signal,
@@ -279,14 +287,21 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
     });
   }
 
-  preview(id: string, signal: AbortSignal) {
+  preview(id: string, signal: AbortSignal, retryCatalog = false) {
     return this.run('preview', signal, async (store, signal) => {
       const snapshot = await this.loadSnapshot(store, id, signal);
       signal.throwIfAborted();
       const preview = await store.preview(snapshot);
       // The sync picker imports models too; prepare its dependency before offering confirmation.
       if (preview.providers.some((provider) => !provider.unavailableReason)) {
-        await this.ensureModelRegistryReady!();
+        try {
+          await this.ensureModelRegistryReady!(retryCatalog ? { force: true } : undefined);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!isHttpError(error) || error.kind === 'cancelled') throw error;
+          this.reportUnexpected('preview.catalog', error);
+          throw desktopError('catalog-unavailable', 'The model catalog is unavailable');
+        }
       }
       signal.throwIfAborted();
       return preview;
@@ -305,7 +320,7 @@ export class DesktopConnectionRuntime extends BaseService implements DesktopConn
     });
   }
 
-  protected async onStop(): Promise<void> {
+  protected override async onStop(): Promise<void> {
     this.stopped = true;
     for (const controller of this.controllers) controller.abort();
     await this.tail;
@@ -444,6 +459,7 @@ function deviceName(): string {
 
 /** Protocol failures become the reason codes the settings screens already translate. */
 function translate(error: unknown): unknown {
+  if (error instanceof RelayAdmissionError) return desktopError(error.reason, error.message);
   if (error instanceof DesktopUnreachableError) {
     logger.warn('Desktop unreachable', { attempts: error.attempts });
     return new DataApiError(ErrorCode.INVALID_OPERATION, 'Could not connect to the desktop', {

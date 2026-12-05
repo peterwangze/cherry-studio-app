@@ -5,12 +5,11 @@ import {
   type AxiosInstance,
   type AxiosRequestConfig,
   type AxiosResponse,
-  type CreateAxiosDefaults,
   type InternalAxiosRequestConfig,
 } from 'axios';
-import { fetch as expoFetch } from 'expo/fetch';
 
 import type {
+  HttpCallerMetadata,
   HttpClient,
   HttpErrorDecoder,
   HttpHeaders,
@@ -20,19 +19,31 @@ import type {
   HttpResponse,
 } from './HttpClient';
 import { HttpError, isHttpError } from './HttpError';
+import {
+  HTTP_CREDENTIALS,
+  httpFetch,
+  type HttpFetchOptions,
+  HTTP_RESPONSE_LIMIT,
+  HttpResponseLimit,
+} from './httpFetch';
 import { mapAxiosError } from './mapAxiosError';
 import { serializeHttpQuery } from './serializeHttpQuery';
 import { toHttpHeaders } from './toHttpHeaders';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const HTTP_ROUTE = Symbol('httpRoute');
-const HTTP_REQUEST = Symbol('httpRequest');
-const HTTP_METHODS = new Set<HttpMethod>(['DELETE', 'GET', 'PATCH', 'POST', 'PUT']);
+const HTTP_CONTEXT = Symbol('httpContext');
+const HTTP_METHODS = new Set<HttpMethod>([
+  'DELETE',
+  'GET',
+  'HEAD',
+  'OPTIONS',
+  'PATCH',
+  'POST',
+  'PUT',
+]);
 const HTTP_RESPONSE_TYPES = new Set(['json', 'text', 'arraybuffer']);
 
-type AxiosFetch = NonNullable<NonNullable<CreateAxiosDefaults['env']>['fetch']>;
-
-export interface CreateHttpClientOptions {
+export interface CreateHttpClientOptions extends HttpCallerMetadata {
   baseUrl: string;
   errorDecoder?: HttpErrorDecoder;
   headers?: HttpHeaders;
@@ -42,7 +53,7 @@ export interface CreateHttpClientOptions {
   timeoutMs?: number;
 }
 
-interface HttpRoute {
+interface HttpRoute extends HttpCallerMetadata {
   readonly baseUrl: string;
   readonly errorDecoder?: HttpErrorDecoder;
   readonly headers: HttpHeaders;
@@ -55,16 +66,26 @@ const acceptSuccessfulStatus = (status: number) => status >= 200 && status < 300
 const acceptAllStatuses = () => true;
 
 interface RoutedAxiosConfig {
-  [HTTP_REQUEST]?: HttpRequest<unknown>;
-  [HTTP_ROUTE]?: HttpRoute;
+  [HTTP_CONTEXT]?: HttpRequestContext;
 }
 
 type RoutedAxiosRequestConfig = AxiosRequestConfig & RoutedAxiosConfig;
-type RoutedInternalAxiosRequestConfig = InternalAxiosRequestConfig & RoutedAxiosConfig;
+type RoutedAxiosResponse = AxiosResponse & { truncated?: boolean };
 
 interface HttpRequestContext {
-  readonly request: HttpRequest<unknown>;
+  request: HttpRequest<unknown>;
   readonly route: HttpRoute;
+}
+
+// Non-plain class instance so Axios mergeConfig preserves object identity across request interceptors.
+class AxiosRequestContext implements HttpRequestContext {
+  request: HttpRequest<unknown>;
+  readonly route: HttpRoute;
+
+  constructor(request: HttpRequest<unknown>, route: HttpRoute) {
+    this.request = request;
+    this.route = route;
+  }
 }
 
 function assertValidBaseUrl(baseUrl: string): void {
@@ -124,8 +145,8 @@ function assertValidRequest(request: HttpRequest<unknown>): void {
     });
   }
 
-  if (request.method === 'GET' && request.body !== undefined) {
-    throw new HttpError('HTTP GET requests must not include a body.', {
+  if ((request.method === 'GET' || request.method === 'HEAD') && request.body !== undefined) {
+    throw new HttpError('HTTP GET and HEAD requests must not include a body.', {
       code: 'INVALID_REQUEST_BODY',
       kind: 'internal',
     });
@@ -151,6 +172,17 @@ function assertValidRequest(request: HttpRequest<unknown>): void {
   if (request.responseType !== undefined && !HTTP_RESPONSE_TYPES.has(request.responseType)) {
     throw new HttpError('HTTP response type is invalid.', {
       code: 'INVALID_RESPONSE_TYPE',
+      kind: 'internal',
+    });
+  }
+
+  if (
+    (request.truncateResponse !== undefined && typeof request.truncateResponse !== 'boolean') ||
+    (request.truncateResponse &&
+      (request.responseType !== 'text' || request.maxResponseBytes === undefined))
+  ) {
+    throw new HttpError('HTTP response truncation requires a bounded text response.', {
+      code: 'INVALID_RESPONSE_TRUNCATION',
       kind: 'internal',
     });
   }
@@ -180,11 +212,7 @@ function mergeHeaders(defaults: HttpHeaders, requestHeaders?: HttpHeaders): Http
 }
 
 function getRequestContext(config?: AxiosRequestConfig): HttpRequestContext | undefined {
-  const routedConfig = config as RoutedAxiosRequestConfig | undefined;
-  const request = routedConfig?.[HTTP_REQUEST];
-  const route = routedConfig?.[HTTP_ROUTE];
-
-  return request && route ? { request, route } : undefined;
+  return (config as RoutedAxiosRequestConfig | undefined)?.[HTTP_CONTEXT];
 }
 
 async function dispatchError(error: unknown, context?: HttpRequestContext): Promise<HttpError> {
@@ -192,6 +220,10 @@ async function dispatchError(error: unknown, context?: HttpRequestContext): Prom
     error,
     context?.request.errorDecoder ?? context?.route.errorDecoder,
     context?.request.logPath,
+    context && {
+      serviceName: context.request.serviceName ?? context.route.serviceName,
+      operation: context.request.operation ?? context.route.operation,
+    },
   );
 
   if (!context) {
@@ -212,7 +244,10 @@ async function dispatchError(error: unknown, context?: HttpRequestContext): Prom
             kind: 'internal',
           });
     } catch (interceptorError) {
-      mappedError = mapAxiosError(interceptorError, undefined, context.request.logPath);
+      mappedError = mapAxiosError(interceptorError, undefined, context.request.logPath, {
+        serviceName: context.request.serviceName ?? context.route.serviceName,
+        operation: context.request.operation ?? context.route.operation,
+      });
     }
   }
 
@@ -222,7 +257,6 @@ async function dispatchError(error: unknown, context?: HttpRequestContext): Prom
 const dispatchRequestInterceptors = async (
   config: InternalAxiosRequestConfig,
 ): Promise<InternalAxiosRequestConfig> => {
-  const routedConfig = config as RoutedInternalAxiosRequestConfig;
   const context = getRequestContext(config);
 
   if (!context) {
@@ -241,18 +275,46 @@ const dispatchRequestInterceptors = async (
 
     assertValidRequest(request);
 
-    routedConfig[HTTP_REQUEST] = request;
+    context.request = request;
     config.baseURL = context.route.baseUrl;
     config.data = request.body;
     config.headers = AxiosHeaders.from(request.headers);
     config.method = request.method;
-    config.maxContentLength = request.maxResponseBytes ?? -1;
+    config.maxContentLength = request.truncateResponse ? -1 : (request.maxResponseBytes ?? -1);
     config.params = request.query;
     config.responseType = request.responseType;
+    // Serialized bodies are already wire data, including intentionally invalid JSON.
+    if (typeof request.body === 'string') config.transformRequest = [(data) => data];
     config.signal = request.signal;
-    config.fetchOptions = { redirect: request.redirect };
+    const fetchOptions: HttpFetchOptions = {
+      redirect: request.redirect,
+      // Pass this directly to Expo as well: RN's Request.prototype has no credentials property,
+      // so Axios ignores withCredentials and (since 1.20+) strips string `credentials` from
+      // fetchOptions before calling fetch. The symbol survives Axios's sanitization and is
+      // restored onto Expo's init at the httpFetch boundary.
+      ...(request.credentials === undefined
+        ? {}
+        : {
+            credentials: request.credentials,
+            [HTTP_CREDENTIALS]: request.credentials,
+          }),
+    };
+    const maxBytes = request.maxResponseBytes;
+    const hasBoundedBody =
+      maxBytes !== undefined &&
+      (request.truncateResponse || request.responseType === 'arraybuffer');
+    if (hasBoundedBody) {
+      fetchOptions[HTTP_RESPONSE_LIMIT] = new HttpResponseLimit(
+        request.responseType === 'arraybuffer' ? 'arraybuffer' : 'truncate-text',
+        maxBytes,
+        request.timeoutMs ?? context.route.timeoutMs,
+        config,
+      );
+    }
+    config.fetchOptions = fetchOptions;
     if (request.credentials) config.withCredentials = false;
-    config.timeout = request.timeoutMs ?? context.route.timeoutMs;
+    // The fetch boundary owns one deadline through headers and bounded body consumption.
+    config.timeout = hasBoundedBody ? 0 : (request.timeoutMs ?? context.route.timeoutMs);
     config.url = request.path;
     config.validateStatus =
       context.route.statusPolicy === 'all' ? acceptAllStatuses : acceptSuccessfulStatus;
@@ -274,10 +336,14 @@ const dispatchResponseInterceptors = async (response: AxiosResponse): Promise<Ax
     );
   }
 
+  const truncated = (response.config.fetchOptions as HttpFetchOptions | undefined)?.[
+    HTTP_RESPONSE_LIMIT
+  ]?.truncated;
   let httpResponse: HttpResponse<unknown> = {
     data: response.data,
     headers: toHttpHeaders(response.headers),
     status: response.status,
+    ...(truncated === undefined ? {} : { truncated }),
   };
 
   try {
@@ -294,6 +360,8 @@ const dispatchResponseInterceptors = async (response: AxiosResponse): Promise<Ax
   response.data = httpResponse.data;
   response.headers = AxiosHeaders.from(httpResponse.headers);
   response.status = httpResponse.status;
+  if (httpResponse.truncated !== undefined)
+    (response as RoutedAxiosResponse).truncated = httpResponse.truncated;
   return response;
 };
 
@@ -302,7 +370,11 @@ const dispatchRejectedResponse = async (error: unknown): Promise<never> => {
     typeof error === 'object' && error !== null && 'config' in error
       ? (error.config as AxiosRequestConfig | undefined)
       : undefined;
-  throw await dispatchError(error, getRequestContext(config));
+  const context = getRequestContext(config);
+  if (!context) {
+    throw error;
+  }
+  throw await dispatchError(error, context);
 };
 
 function createAxiosTransport(adapter?: AxiosAdapter): AxiosInstance {
@@ -310,7 +382,7 @@ function createAxiosTransport(adapter?: AxiosAdapter): AxiosInstance {
     adapter: adapter ?? 'fetch',
     allowAbsoluteUrls: false,
     env: {
-      fetch: expoFetch as unknown as AxiosFetch,
+      fetch: httpFetch,
     },
     paramsSerializer: { serialize: serializeHttpQuery },
     timeout: DEFAULT_TIMEOUT_MS,
@@ -345,6 +417,8 @@ function createHttpClientWithTransport(
 
   const route: HttpRoute = Object.freeze({
     baseUrl: options.baseUrl,
+    serviceName: options.serviceName,
+    operation: options.operation,
     errorDecoder: options.errorDecoder,
     headers: Object.freeze({ ...options.headers }),
     interceptors: Object.freeze([...(options.interceptors ?? [])]),
@@ -361,11 +435,11 @@ function createHttpClientWithTransport(
         headers: mergeHeaders(route.headers, request.headers),
       };
       assertValidRequest(routedRequest);
+      const context: HttpRequestContext = new AxiosRequestContext(routedRequest, route);
 
       try {
         const response = await transport.request<TResponse>({
-          [HTTP_REQUEST]: routedRequest,
-          [HTTP_ROUTE]: route,
+          [HTTP_CONTEXT]: context,
           baseURL: route.baseUrl,
           data: routedRequest.body,
           headers: routedRequest.headers,
@@ -377,18 +451,19 @@ function createHttpClientWithTransport(
           timeout: routedRequest.timeoutMs ?? route.timeoutMs,
           url: routedRequest.path,
         } as RoutedAxiosRequestConfig);
+        const truncated = (response as RoutedAxiosResponse).truncated;
 
         return Object.freeze({
           data: response.data,
           headers: toHttpHeaders(response.headers),
           status: response.status,
+          ...(truncated === undefined ? {} : { truncated }),
         });
       } catch (error) {
-        throw mapAxiosError(
-          error,
-          routedRequest.errorDecoder ?? route.errorDecoder,
-          routedRequest.logPath,
-        );
+        if (isHttpError(error)) {
+          throw error;
+        }
+        throw await dispatchError(error, context);
       }
     },
   });

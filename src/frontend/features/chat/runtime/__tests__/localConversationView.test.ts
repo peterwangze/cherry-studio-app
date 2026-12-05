@@ -61,6 +61,7 @@ function fixture(initial: Partial<AgentSessionChatState> = {}) {
     respondApproval: jest.fn(async () => undefined),
     respondQuestion: jest.fn(async () => undefined),
     retryMessage: jest.fn(async () => undefined),
+    editUserMessage: jest.fn(async () => undefined),
     editMessage: jest.fn(async () => undefined),
     forkSession: jest.fn(async () => ({ id: 'fork' }) as never),
     deleteTurn: jest.fn(async () => undefined),
@@ -101,12 +102,12 @@ test('every successful answer offers editing, disabled together while the sessio
   const rows = [message('first'), message('second')];
   const f = fixture();
   const history = f.projector.history(rows, f.state);
-  expect(history.map((row) => row.actions.edit?.availability.state)).toEqual([
+  expect(history.map((row) => row.actions.editAnswer?.availability.state)).toEqual([
     'enabled',
     'enabled',
   ]);
   f.set({ isSubmitting: true });
-  expect(f.projector.message(rows[0], f.state).actions.edit?.availability).toEqual({
+  expect(f.projector.message(rows[0], f.state).actions.editAnswer?.availability).toEqual({
     state: 'disabled',
     reason: 'busy',
   });
@@ -253,6 +254,8 @@ test('message actions follow the busy state and reuse projections while it is un
   expect(f.projector.message(answer, f.state)).toBe(idle);
   expect(idle.actions.retry?.availability).toEqual({ state: 'enabled' });
   expect(idle.actions.remove?.availability).toEqual({ state: 'enabled' });
+  await idle.actions.remove!.execute(undefined);
+  expect(f.client.deleteTurn).toHaveBeenCalledWith('session', answer.turnId, answer.id);
   expect(await idle.actions.fork!.execute({ title: 'Copy' })).toEqual({
     state: 'applied',
     value: { source: { kind: 'local' }, sessionId: 'fork' },
@@ -284,7 +287,50 @@ test('message actions follow the busy state and reuse projections while it is un
   expect(f.client.retryMessage).not.toHaveBeenCalled();
   expect(f.projector.message(message('user', 'user'), f.state).actions.retry).toBeUndefined();
   expect(f.projector.message(message('user', 'user'), f.state).actions.answerWith).toBeUndefined();
+  const user = message('question', 'user');
+  // Editing a question waits for the Session to settle, like regeneration.
+  const busyEdit = f.projector.message(user, f.state).actions.editQuestion;
+  expect(busyEdit?.availability).toEqual({ state: 'disabled', reason: 'busy' });
+  expect(await busyEdit!.execute({ text: 'edited' })).toMatchObject({
+    state: 'rejected',
+    failure: { code: 'conflict' },
+  });
+  expect(f.client.editUserMessage).not.toHaveBeenCalled();
+  f.set({ activeTurn: null });
+  const idleEdit = f.projector.message(user, f.state).actions.editQuestion;
+  expect(idleEdit?.availability).toEqual({ state: 'enabled' });
+  expect(await idleEdit!.execute({ text: 'edited' })).toEqual({
+    state: 'applied',
+    value: undefined,
+  });
+  expect(f.client.editUserMessage).toHaveBeenCalledWith({
+    sessionId: 'session',
+    messageId: 'question',
+    text: 'edited',
+  });
+  f.client.editUserMessage.mockClear();
+  expect(
+    await f.projector.message(message('system', 'system'), f.state).actions.editQuestion?.execute({
+      text: 'edited',
+    }),
+  ).toBeUndefined();
   expect(f.projector.message(message('system', 'system'), f.state).actions).toEqual({});
+});
+
+test('offers branch switching for sibling questions', async () => {
+  const f = fixture();
+  const siblings = [
+    { id: 'question-0', modelId: null, status: 'success' as const, siblingsGroupId: 0 },
+    { id: 'question', modelId: null, status: 'success' as const, siblingsGroupId: 0 },
+  ];
+  const row = { ...message('question', 'user'), siblings };
+  const select = f.projector.message(row, f.state).actions.select;
+  expect(select?.availability).toEqual({ state: 'enabled' });
+  expect(await select!.execute({ messageId: 'question-0' })).toEqual({
+    state: 'applied',
+    value: undefined,
+  });
+  expect(f.client.selectMessage).toHaveBeenCalledWith('session', 'question-0');
 });
 
 test('history keeps its rows while live state streams and refreshes them when busy state changes', () => {
@@ -301,6 +347,94 @@ test('history keeps its rows while live state streams and refreshes them when bu
   expect(idle).not.toBe(streaming);
   expect(idle[0].actions.retry?.availability).toEqual({ state: 'enabled' });
   expect(f.projector.history([...history], f.state)).toEqual(idle);
+});
+
+test.each(['error', 'interrupted', 'cancelled'] as const)(
+  'a %s answer and its card show pending during retry preparation without changing stored content',
+  (status) => {
+    const answer: AgentMessageView = {
+      ...message('answer'),
+      parentId: 'question',
+      status,
+      parts: [
+        ...message('answer').parts,
+        {
+          id: 'original-failure',
+          type: 'data-error',
+          data: { code: 'EXECUTION_FAILED', message: 'Original failure', retryable: true },
+        },
+      ],
+      siblings: [
+        { id: 'answer', modelId: null, status, siblingsGroupId: 0 },
+        { id: 'other-answer', modelId: null, status: 'success', siblingsGroupId: 0 },
+      ],
+    };
+    const rows = [answer];
+    const f = fixture();
+    const [original] = f.projector.history(rows, f.state);
+
+    f.set({ isSubmitting: true, pendingRetryMessageId: answer.id });
+    const [pending] = f.projector.history(rows, f.state);
+    expect(pending.state).toBe('pending');
+    expect(pending.display).toMatchObject({
+      id: answer.id,
+      status: 'pending',
+      data: { parts: [] },
+      branch: {
+        siblings: [
+          { id: answer.id, status: 'pending' },
+          { id: 'other-answer', status: 'success' },
+        ],
+      },
+    });
+    expect(pending.actions.retry).toBeUndefined();
+    expect(pending.actions.answerWith).toBeUndefined();
+    expect(answer.status).toBe(status);
+    expect(answer.parts).toMatchObject([
+      ...message('answer').parts,
+      { type: 'data-error', data: { message: 'Original failure' } },
+    ]);
+    expect(answer.siblings?.map((sibling) => sibling.status)).toEqual([status, 'success']);
+
+    // An observed reservation may remove the overlay before admission finishes.
+    f.set({ pendingRetryMessageId: undefined });
+    const [restored] = f.projector.history(rows, f.state);
+    expect(restored.state).toBe(status);
+    expect(restored.display.branch).toEqual(original.display.branch);
+    expect(restored.display.data.parts).toEqual(original.display.data.parts);
+    expect(restored.actions.retry?.availability.state).toBe('disabled');
+    f.set({ isSubmitting: false });
+    expect(f.projector.history(rows, f.state)[0].actions.retry?.availability.state).toBe('enabled');
+  },
+);
+
+test('regeneration and explicit model selection keep the original answer visible during admission', () => {
+  const f = fixture({ isSubmitting: true, pendingRetryMessageId: 'success' });
+  expect(f.projector.message(message('success'), f.state).state).toBe('success');
+  f.set({ pendingRetryMessageId: undefined });
+  const failed = { ...message('failed'), status: 'error' as const };
+  const projected = f.projector.message(failed, f.state);
+  expect(projected.state).toBe('error');
+  expect(projected.display.data.parts).toEqual(
+    expect.arrayContaining([expect.objectContaining({ type: 'text', text: 'failed' })]),
+  );
+  expect(projected.actions.answerWith?.availability.state).toBe('disabled');
+});
+
+test('retry admission reports busy preparation while preserving the last settled execution', () => {
+  const f = fixture({
+    isSubmitting: true,
+    activeTurn: { id: 'previous', status: 'failed' } as AgentSessionChatState['activeTurn'],
+  });
+  const admitting = f.projector.snapshot(f.state, undefined);
+  expect(admitting.isSubmitting).toBe(true);
+  expect(admitting.executions).toMatchObject([{ id: 'previous', state: 'failed' }]);
+  f.set({ activeTurn: { id: 'retry', status: 'running' } as AgentSessionChatState['activeTurn'] });
+  expect(f.projector.snapshot(f.state, undefined).executions).toMatchObject([
+    { id: 'retry', state: 'running' },
+  ]);
+  f.set({ isSubmitting: false });
+  expect(f.projector.snapshot(f.state, undefined).isSubmitting).toBe(false);
 });
 
 test('cancellation targets the observed turn and the snapshot reports freshness from the client', async () => {
@@ -329,4 +463,40 @@ test('cancellation targets the observed turn and the snapshot reports freshness 
     freshness: { state: 'unavailable', failure: { code: 'internal' } },
     executions: [],
   });
+});
+
+test('user branching and assistant reply editing keep distinct action contracts', async () => {
+  const f = fixture();
+  const question = f.projector.message(message('question', 'user'), f.state);
+  const answer = f.projector.message(message('answer'), f.state);
+  expect(question.actions.editAnswer).toBeUndefined();
+  expect(question.actions.editQuestion?.availability.state).toBe('enabled');
+  expect(answer.actions.editAnswer?.availability.state).toBe('enabled');
+  expect(answer.actions.editQuestion).toBeUndefined();
+  await question.actions.editQuestion!.execute({ text: 'Question revised' });
+  expect(f.client.editUserMessage).toHaveBeenCalledWith({
+    sessionId: 'session',
+    messageId: 'question',
+    text: 'Question revised',
+  });
+});
+
+test('only assistant answers with a turn ID can offer removal', () => {
+  const f = fixture();
+  const answer = message('answer');
+  expect(f.projector.message(answer, f.state).actions.remove?.availability.state).toBe('enabled');
+  expect(f.projector.message(message('question', 'user'), f.state).actions.remove).toBeUndefined();
+  expect(f.projector.message({ ...answer, turnId: null }, f.state).actions.remove).toBeUndefined();
+});
+
+test('snapshot preserves freshness and interactions identity across streaming message updates', () => {
+  const f = fixture({
+    activeTurn: { id: 'turn', status: 'running' } as AgentSessionChatState['activeTurn'],
+    liveMessages: [message('live-1')],
+  });
+  const first = f.projector.snapshot(f.state, 'Title');
+  f.set({ liveMessages: [{ ...message('live-1'), updatedAt: '2026-10-14T00:00:01.000Z' }] });
+  const second = f.projector.snapshot(f.state, 'Title');
+  expect(second.freshness).toBe(first.freshness);
+  expect(second.interactions).toBe(first.interactions);
 });

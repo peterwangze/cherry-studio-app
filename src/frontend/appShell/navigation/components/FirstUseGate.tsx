@@ -1,43 +1,71 @@
-import { ContentState } from '@cherrystudio/ui/components';
-import { Redirect } from 'expo-router';
-import type { PropsWithChildren } from 'react';
+import { ContentState } from '@cherrystudio/ui/shell';
+import { Redirect, type Href } from 'expo-router';
+import { type PropsWithChildren, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { View } from 'react-native';
 
-import { usePreference, useQuery } from '@/frontend/data';
-import { useLatestAgentSession } from '@/frontend/hooks/agent';
+import { useStartupReadyAfterFrames } from '@/frontend/appShell/startup/useStartupReadyAfterFrames';
+import { usePreference } from '@/frontend/data';
 
-/** Seeded Agents have no model, so first use is determined before restoring the chat route. */
-export function FirstUseGate({ children }: PropsWithChildren) {
+import { useFirstUseAdmission } from '../FirstUseAdmission';
+
+function Loading() {
+  return <View className="flex-1 bg-background" />;
+}
+
+/** Commit before leaving, including before the SDK can switch to a new profile. */
+function OnboardingRedirect({ href, status }: { href: Href; status: 'welcome' }) {
   const { t } = useTranslation();
-  const [status] = usePreference('app.onboarding.status');
-  const models = useQuery('/models', {
-    enabled: status === 'unseen',
-    query: { enabled: true, isSystemSupported: true },
-    retry: false,
-  });
-  // Existing conversations also identify an installation that should skip onboarding.
-  const latestSession = useLatestAgentSession({
-    enabled: status === 'unseen',
-  });
+  const [, setStatus] = usePreference('app.onboarding.status');
+  const [saved, setSaved] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const reportReadyAfterFrames = useStartupReadyAfterFrames();
 
-  if (status === 'pending') return <Redirect href="/onboarding" />;
-  if (status !== 'unseen') return children;
-  // A background refresh must not unmount an already admitted chat.
-  if (models.isPending || latestSession.isLoading) {
+  useEffect(() => {
+    let active = true;
+    void setStatus(status, { optimistic: false }).then(
+      () => {
+        if (active) setSaved(true);
+      },
+      () => {
+        if (active) setFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [attempt, setStatus, status]);
+
+  if (saved) return <Redirect href={href} />;
+  if (failed)
     return (
-      <View className="flex-1 justify-center">
-        <ContentState.Loading title={t('onboarding.loading')} />
+      <View className="flex-1 justify-center bg-background px-6" onLayout={reportReadyAfterFrames}>
+        <ContentState.Error
+          title={t('onboarding.saveFailed')}
+          primaryAction={{
+            children: t('common.retry'),
+            onPress: () => {
+              setFailed(false);
+              setAttempt((current) => current + 1);
+            },
+          }}
+        />
       </View>
     );
+  return <Loading />;
+}
+
+/** Admits the drawer route after first-use status is known. */
+export function FirstUseGate({ children }: PropsWithChildren) {
+  switch (useFirstUseAdmission()) {
+    case 'checking':
+      return <Loading />;
+    case 'new':
+      return <OnboardingRedirect href="/onboarding" status="welcome" />;
+    case 'resume':
+      return <Redirect href="/onboarding" />;
+    case 'admitted':
+      return children;
   }
-  // A failed read never treats an existing installation as a first launch.
-  if (
-    models.isError ||
-    latestSession.error ||
-    (models.data?.length ?? 0) > 0 ||
-    latestSession.session
-  )
-    return children;
-  return <Redirect href="/onboarding" />;
 }

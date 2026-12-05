@@ -6,6 +6,7 @@ import type {
   AgentSubmitMessageInput,
 } from '@/shared/contracts/agent';
 import type { DocumentParserMode } from '@/shared/contracts/fileAttachment';
+import type { DesktopDispatchSessionRef } from '@/shared/data/types/desktopDispatchTool';
 import { FileEntryIdSchema, type FileEntryId } from '@/shared/data/types/file';
 import { createUniqueModelId } from '@/shared/data/types/model';
 
@@ -71,6 +72,28 @@ jest.mock('@/backend/services/file/anydocParser', () => ({
 }));
 
 describe('turn preparation', () => {
+  test('falls back after a conversation pick is withdrawn and ignores its model-specific effort', async () => {
+    const harness = createHarness();
+    const oldModelId = createUniqueModelId(OVERRIDE_MODEL.providerId, OVERRIDE_MODEL.modelId);
+    const defaultModelId = createUniqueModelId(BASE_MODEL.providerId, BASE_MODEL.modelId);
+    // A sync committed after the Session read but before the Agent read.
+    harness.getSession.mockResolvedValue({ ...SESSION, model: oldModelId });
+    harness.getAgent.mockResolvedValue({ ...AGENT, allowedModelIds: [defaultModelId] });
+    const signal = new AbortController().signal;
+    const input = {
+      ...textInput(),
+      reasoningEffort: 'high',
+      reasoningEffortModelId: oldModelId,
+    } as const;
+
+    const plan = await prepareTurn(harness.dependencies, input, signal);
+    expect(plan.inferenceSnapshot.model.uniqueModelId).toBe(defaultModelId);
+    expect(plan.inferenceSnapshot.reasoningEffort).toBe(AGENT.options.reasoningEffort);
+    await expect(
+      prepareTurn(harness.dependencies, { ...input, modelId: oldModelId }, signal),
+    ).rejects.toMatchObject({ view: { code: 'CAPABILITY_UNSUPPORTED' } });
+  });
+
   test.each(['existing', 'initial', 'durable'] as const)(
     'standard %s chat remains available without function calling or tool discovery',
     async (kind) => {
@@ -316,6 +339,8 @@ describe('turn preparation', () => {
       });
       harness.getSystemTools.mockResolvedValueOnce([
         { ...tool('builtin_read', 'auto'), effect: 'read' },
+        { ...tool('ssh_read_file', 'auto'), effect: 'read' },
+        { ...tool('ssh_list_files', 'auto'), effect: 'read' },
         { ...tool('builtin_gated_read', 'ask'), effect: 'read', autoApprovalEligible: false },
         { ...tool('builtin_write', 'auto'), effect: 'write' },
       ]);
@@ -509,11 +534,13 @@ describe('turn preparation', () => {
 
     expect(harness.getSystemTools).toHaveBeenCalledWith({
       workspaceFolderId: null,
+      sessionId: SESSION_ID,
       agentId: AGENT.id,
       askUser: harness.askUser,
       model: OVERRIDE_MODEL,
       acceptsImages: true,
       resources: plan.resources,
+      dispatchedDesktopSessions: [],
       documentParserMode: 'anydoc',
       resolveUsageAttribution: plan.usageAttribution.resolve,
     });
@@ -665,9 +692,12 @@ describe('turn preparation', () => {
       const pluginReferences = [
         { type: 'plugin' as const, pluginId: 'feishu', label: '飞书', offset: 0 },
       ];
+      const sshReferences = [{ type: 'ssh' as const, label: 'SSH · guoxu', offset: 8 }];
       const selected = await prepare({
         ...textInput(),
-        parts: [{ type: 'text', text: '飞书 查找文档', pluginReferences }],
+        parts: [
+          { type: 'text', text: '飞书 查找文档 SSH · guoxu', pluginReferences, sshReferences },
+        ],
       });
       const unselected = await prepare(textInput());
       expect(selected.tools).toEqual([harness.configuredTool]);
@@ -676,7 +706,14 @@ describe('turn preparation', () => {
       expect(unselected.inferenceSnapshot.tools).toEqual(selected.inferenceSnapshot.tools);
       expect(selected.agent).toEqual(AGENT);
       expect(selected.userParts).toEqual([
-        { id: 'input-0', type: 'text', text: '飞书 查找文档', pluginReferences, state: 'done' },
+        {
+          id: 'input-0',
+          type: 'text',
+          text: '飞书 查找文档 SSH · guoxu',
+          pluginReferences,
+          sshReferences,
+          state: 'done',
+        },
       ]);
     },
   );
@@ -708,23 +745,40 @@ describe('turn preparation', () => {
     expect(harness.loadWorkflowLoads).toHaveBeenCalledWith(SESSION_ID, undefined);
   });
 
-  test('freezes the web policy independently of Agent mode', async () => {
+  test('restores dispatch receipts at the selected branch boundary for a turn', async () => {
     const harness = createHarness();
-    const policy = {
-      modelToolsPreferred: true,
-      clientSearchAvailable: true,
-      clientFetchAvailable: false,
-    };
-    harness.dependencies.webTools = async () => policy;
-    const prepare = async () =>
-      (await prepareTurn(harness.dependencies, textInput(), new AbortController().signal)).webTools;
-
-    expect(await prepare()).toEqual(policy);
-    harness.getAgent.mockResolvedValue({ ...AGENT, mode: 'minimal' });
-    expect(await prepare()).toEqual(policy);
-    harness.getAgent.mockResolvedValue({ ...AGENT });
-    expect(await prepare()).toEqual(policy);
+    const receipt = { connectionId: 'desktop', sessionId: 'remote' };
+    harness.loadDispatchedDesktopSessions.mockResolvedValueOnce([receipt]);
+    await prepareTurn(harness.dependencies, textInput(), new AbortController().signal, undefined, {
+      through: 'branch-anchor',
+    });
+    expect(harness.loadDispatchedDesktopSessions).toHaveBeenCalledWith(SESSION_ID, 'branch-anchor');
+    expect(harness.getSystemTools).toHaveBeenCalledWith(
+      expect.objectContaining({ dispatchedDesktopSessions: [receipt] }),
+    );
   });
+
+  test.each(['preferred', 'fallback', 'disabled'] as const)(
+    'freezes the web policy independently of Agent mode (%s)',
+    async (modelTools) => {
+      const harness = createHarness();
+      const policy = {
+        modelTools,
+        clientSearchAvailable: true,
+        clientFetchAvailable: false,
+      };
+      harness.dependencies.webTools = async () => policy;
+      const prepare = async () =>
+        (await prepareTurn(harness.dependencies, textInput(), new AbortController().signal))
+          .webTools;
+
+      expect(await prepare()).toEqual(policy);
+      harness.getAgent.mockResolvedValue({ ...AGENT, mode: 'minimal' });
+      expect(await prepare()).toEqual(policy);
+      harness.getAgent.mockResolvedValue({ ...AGENT });
+      expect(await prepare()).toEqual(policy);
+    },
+  );
 
   test('stops at session admission when the session does not exist', async () => {
     const harness = createHarness();
@@ -985,6 +1039,44 @@ describe('Skill turn preparation', () => {
     expect(harness.loadRuntimeTurnContext).not.toHaveBeenCalled();
     expect(plan.skills.active?.get(skillId)?.instructions).toBe('Use a concise outline.');
   });
+
+  test('prepareInitialTurn uses parsed.modelId fallback when sessionModelId is omitted and rejects disallowed pool models', async () => {
+    const harness = createHarness();
+    const fallbackModelId = createUniqueModelId(OVERRIDE_MODEL.providerId, OVERRIDE_MODEL.modelId);
+    harness.getAgent.mockImplementationOnce(async (_agentId, fallback) => ({
+      ...AGENT,
+      model: fallback === fallbackModelId ? OVERRIDE_MODEL : BASE_MODEL,
+      allowedModelIds: [fallbackModelId],
+    }));
+
+    const plan = await prepareInitialTurn(
+      harness.dependencies,
+      {
+        ...textInput(),
+        agentId: AGENT_ID,
+        modelId: fallbackModelId,
+      },
+      new AbortController().signal,
+    );
+    expect(harness.getAgent).toHaveBeenCalledWith(AGENT_ID, fallbackModelId);
+    expect(plan.agent.model).toEqual(OVERRIDE_MODEL);
+
+    harness.getAgent.mockResolvedValueOnce({
+      ...AGENT,
+      allowedModelIds: [createUniqueModelId(BASE_MODEL.providerId, BASE_MODEL.modelId)],
+    });
+    await expect(
+      prepareInitialTurn(
+        harness.dependencies,
+        {
+          ...textInput(),
+          agentId: AGENT_ID,
+          modelId: fallbackModelId,
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ view: { code: 'CAPABILITY_UNSUPPORTED' } });
+  });
 });
 
 function createHarness() {
@@ -992,7 +1084,10 @@ function createHarness() {
   const getSession = jest.fn(
     async (_sessionId: string): Promise<AgentSessionView | null> => SESSION,
   );
-  const getAgent = jest.fn(async (_agentId: string): Promise<AgentDefinition | null> => AGENT);
+  const getAgent = jest.fn(
+    async (_agentId: string, _fallbackModelId?: string | null): Promise<AgentDefinition | null> =>
+      AGENT,
+  );
   const getLatestContextCheckpoint = jest.fn(
     async (_sessionId: string): Promise<StoredRuntimeContextCheckpoint | null> => null,
   );
@@ -1004,6 +1099,12 @@ function createHarness() {
     async (_sessionId: string): Promise<StoredSkillActivation[]> => [],
   );
   const loadWorkflowLoads = jest.fn(async (_sessionId: string): Promise<string[]> => []);
+  const loadDispatchedDesktopSessions = jest.fn(
+    async (
+      _sessionId: string,
+      _through?: string | null,
+    ): Promise<DesktopDispatchSessionRef[]> => [],
+  );
   const resolveAvailable = jest.fn(async (fileEntryIds: readonly FileEntryId[]) =>
     fileEntryIds.includes(FILE_ENTRY_ID) ? new Map([[FILE_ENTRY_ID, textFact]]) : new Map(),
   );
@@ -1062,6 +1163,7 @@ function createHarness() {
       loadRuntimeTurnContext,
       loadSkillActivations,
       loadWorkflowLoads,
+      loadDispatchedDesktopSessions,
     },
     systemCapabilities: { getTools: getSystemTools },
   };
@@ -1078,6 +1180,7 @@ function createHarness() {
     loadRuntimeTurnContext,
     loadSkillActivations,
     loadWorkflowLoads,
+    loadDispatchedDesktopSessions,
     preflightModel,
     resolveInferenceModel,
     resolveRuntimeTools,

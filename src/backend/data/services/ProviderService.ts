@@ -1,17 +1,44 @@
 import { inferAdapterFamily } from '@cherrystudio/provider-registry';
 import { loggerService } from '@logger';
-import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  isNull,
+  ne,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 
 import { application } from '@/backend/core/application/Application';
+import { publishDataApiChanges } from '@/backend/data/dataApiChanges';
 import type { Database } from '@/backend/data/db/DbService';
-import { agentTable, monotonicUpdateTimestamp, userModelTable } from '@/backend/data/db/schemas';
+import {
+  createSqliteRowDecoder,
+  readSqliteRows,
+  sqliteSelection,
+} from '@/backend/data/db/readSqliteRows';
+import {
+  agentSessionTable,
+  agentTable,
+  monotonicUpdateTimestamp,
+  userModelTable,
+} from '@/backend/data/db/schemas';
 import type {
   InsertUserProviderRow,
   UserProviderRow,
 } from '@/backend/data/db/schemas/userProvider';
 import { userProviderTable } from '@/backend/data/db/schemas/userProvider';
+import { CLOUD_PROVIDER_ID } from '@/shared/contracts/cloud';
 import { DataApiErrorFactory } from '@/shared/data/api/errors';
+import type { OrderRequest } from '@/shared/data/api/schemas/endpointHelpers';
 import type { ProviderListPageQuery } from '@/shared/data/api/schemas/providers';
 import type { CursorPaginationResponse } from '@/shared/data/api/types';
 import type { EndpointType } from '@/shared/data/types/model';
@@ -32,15 +59,25 @@ import {
 import { resolveAuthOptional } from '@/shared/utils/providerAuth';
 
 import {
+  assertEnterpriseSessionAdmitted,
+  assertUserOwnedProvider,
+  guardMethods,
+  providerSettingsChecks,
+} from './managedResources';
+import {
   assertCustomProviderEndpointConfiguration,
   getRemovedConfiguredChatEndpoints,
 } from './providerModelEndpointIntegrity';
 import { providerRegistryService } from './ProviderRegistryService';
-import { insertManyWithOrderKey, insertWithOrderKey } from './utils/orderKey';
+import { applyScopedMoves, insertManyWithOrderKey, insertWithOrderKey } from './utils/orderKey';
 
 const logger = loggerService.withContext('ProviderService');
 const DEFAULT_PROVIDER_PAGE_LIMIT = 20;
 const MAX_PROVIDER_PAGE_LIMIT = 100;
+const providerSelection = sqliteSelection(getTableColumns(userProviderTable));
+const decodeProviderRow = createSqliteRowDecoder(userProviderTable);
+const providerOrder = sql`${desc(eq(userProviderTable.providerId, CLOUD_PROVIDER_ID))},
+  ${asc(userProviderTable.orderKey)}, ${asc(userProviderTable.providerId)}`;
 
 type ProviderCursor = {
   isEnabled: boolean;
@@ -251,7 +288,9 @@ function rowToProvider(row: UserProviderRow): Provider {
     },
     apiKeys,
     authMethods: metadata.authMethods,
-    authOptional: resolveAuthOptional(row.authConfig, metadata.authOptional),
+    authOptional:
+      row.providerId === CLOUD_PROVIDER_ID ||
+      resolveAuthOptional(row.authConfig, metadata.authOptional),
     authType,
     defaultChatEndpoint: row.defaultChatEndpoint ?? undefined,
     description: metadata.description,
@@ -318,22 +357,20 @@ function decodeProviderCursor(raw: string | undefined): ProviderCursor | null {
 }
 
 function afterProviderCursor(cursor: ProviderCursor): SQL {
-  const afterWithinSection = or(
+  const afterOrderKey = or(
     gt(userProviderTable.orderKey, cursor.orderKey),
     and(
       eq(userProviderTable.orderKey, cursor.orderKey),
       gt(userProviderTable.providerId, cursor.providerId),
     ),
+  );
+  // CherryAI precedes every ordinary row in its enabled/disabled group.
+  const sameGroup = and(
+    eq(userProviderTable.isEnabled, cursor.isEnabled),
+    ne(userProviderTable.providerId, CLOUD_PROVIDER_ID),
+    cursor.providerId === CLOUD_PROVIDER_ID ? undefined : afterOrderKey,
   )!;
-
-  if (cursor.isEnabled) {
-    return or(
-      eq(userProviderTable.isEnabled, false),
-      and(eq(userProviderTable.isEnabled, true), afterWithinSection),
-    )!;
-  }
-
-  return and(eq(userProviderTable.isEnabled, false), afterWithinSection)!;
+  return cursor.isEnabled ? or(sameGroup, eq(userProviderTable.isEnabled, false))! : sameGroup;
 }
 
 function toInsert(input: CreateProviderInput): ProviderInputWithoutOrderKey {
@@ -425,24 +462,24 @@ export class ProviderService {
     return application.get('CacheService');
   }
 
-  private get db() {
-    return this.dbService.getDb();
-  }
-
   async list(query: { enabled?: boolean } = {}): Promise<Provider[]> {
-    const rows =
-      query.enabled === undefined
-        ? await this.db.select().from(userProviderTable).orderBy(asc(userProviderTable.orderKey))
-        : await this.db
-            .select()
-            .from(userProviderTable)
-            .where(eq(userProviderTable.isEnabled, query.enabled))
-            .orderBy(asc(userProviderTable.orderKey));
+    await application.get('ProviderCatalogRuntime').ensureReady();
+    const where =
+      query.enabled === undefined ? sql`1 = 1` : eq(userProviderTable.isEnabled, query.enabled);
+    const rows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows<Pick<UserProviderRow, 'presetProviderId'> & Record<string, unknown>>(
+        sqlite,
+        sql`SELECT ${providerSelection} FROM ${userProviderTable} WHERE ${where} ORDER BY ${providerOrder}`,
+      ),
+    );
 
-    return rows.filter(isMobileSupportedProviderRow).map(rowToProvider);
+    return rows
+      .filter(isMobileSupportedProviderRow)
+      .map((row) => rowToProvider(decodeProviderRow(row)));
   }
 
   async listPage(query: ProviderListPageQuery = {}): Promise<CursorPaginationResponse<Provider>> {
+    await application.get('ProviderCatalogRuntime').ensureReady();
     const limit = Math.min(
       Math.max(query.limit ?? DEFAULT_PROVIDER_PAGE_LIMIT, 1),
       MAX_PROVIDER_PAGE_LIMIT,
@@ -463,17 +500,15 @@ export class ProviderService {
       conditions.push(afterProviderCursor(cursor));
     }
 
-    const rows = await this.db
-      .select()
-      .from(userProviderTable)
-      .where(and(...conditions))
-      .orderBy(
-        desc(userProviderTable.isEnabled),
-        asc(userProviderTable.orderKey),
-        asc(userProviderTable.providerId),
-      )
-      .limit(limit + 1);
-    const pageRows = rows.slice(0, limit);
+    const rows = await this.dbService.withRead((sqlite) =>
+      readSqliteRows(
+        sqlite,
+        sql`SELECT ${providerSelection} FROM ${userProviderTable}
+        WHERE ${and(...conditions) ?? sql`1 = 1`}
+        ORDER BY ${desc(userProviderTable.isEnabled)}, ${providerOrder} LIMIT ${limit + 1}`,
+      ),
+    );
+    const pageRows = rows.slice(0, limit).map(decodeProviderRow);
     const last = pageRows.at(-1);
 
     return {
@@ -491,11 +526,13 @@ export class ProviderService {
   }
 
   async getByProviderId(providerId: string): Promise<Provider> {
-    const [row] = await this.db
-      .select()
-      .from(userProviderTable)
-      .where(eq(userProviderTable.providerId, providerId))
-      .limit(1);
+    const [row] = await this.dbService.withReadDb((db) =>
+      db
+        .select()
+        .from(userProviderTable)
+        .where(eq(userProviderTable.providerId, providerId))
+        .limit(1),
+    );
 
     if (!row || !isMobileSupportedProviderRow(row)) {
       throw DataApiErrorFactory.notFound('Provider', providerId);
@@ -505,11 +542,13 @@ export class ProviderService {
   }
 
   async getRowByProviderId(providerId: string): Promise<UserProviderRow | null> {
-    const [row] = await this.db
-      .select()
-      .from(userProviderTable)
-      .where(eq(userProviderTable.providerId, providerId))
-      .limit(1);
+    const [row] = await this.dbService.withReadDb((db) =>
+      db
+        .select()
+        .from(userProviderTable)
+        .where(eq(userProviderTable.providerId, providerId))
+        .limit(1),
+    );
     return row ?? null;
   }
 
@@ -542,6 +581,7 @@ export class ProviderService {
 
   /** Select a serving key and capture its non-secret identity atomically. */
   async resolveApiKey(providerId: string, override?: string): Promise<ResolvedProviderApiKey> {
+    await assertEnterpriseSessionAdmitted();
     const row = await this.getRowByProviderId(providerId);
 
     if (!row) {
@@ -769,6 +809,10 @@ export class ProviderService {
         .from(userModelTable)
         .where(eq(userModelTable.providerId, providerId));
       await tx
+        .update(agentSessionTable)
+        .set({ updatedAt: monotonicUpdateTimestamp(agentSessionTable.updatedAt) })
+        .where(inArray(agentSessionTable.model, providerModelIds));
+      await tx
         .update(agentTable)
         .set({ updatedAt: monotonicUpdateTimestamp(agentTable.updatedAt) })
         .where(inArray(agentTable.model, providerModelIds));
@@ -793,7 +837,76 @@ export class ProviderService {
 
     await this.dbService.withWriteTx((tx) => batchUpsertProviders(tx, inputs));
   }
+
+  async reorder(providerId: string, anchor: OrderRequest): Promise<void> {
+    await this.reorderBatch([{ anchor, id: providerId }]);
+  }
+
+  async reorderBatch(moves: { anchor: OrderRequest; id: string }[]): Promise<void> {
+    if (moves.length === 0) {
+      return;
+    }
+
+    await this.dbService.withWriteTx((tx) =>
+      applyScopedMoves(tx, userProviderTable, moves, {
+        baseScope: ne(userProviderTable.providerId, CLOUD_PROVIDER_ID),
+        pkColumn: userProviderTable.providerId,
+        scopeColumn: userProviderTable.isEnabled,
+      }),
+    );
+
+    publishDataApiChanges(['/providers', '/providers/page']);
+  }
 }
+
+function assertProviderOrderAnchorAllowed(anchor: OrderRequest): void {
+  if ('before' in anchor) {
+    assertUserOwnedProvider(anchor.before);
+  } else if ('after' in anchor) {
+    assertUserOwnedProvider(anchor.after);
+  }
+}
+
+// The organization supplies an enterprise profile's providers.
+guardMethods(
+  ProviderService,
+  providerSettingsChecks<ProviderService>('provider', [
+    'create',
+    'update',
+    'replaceApiKeys',
+    'updateApiKey',
+    'delete',
+    'batchUpsert',
+    'reorder',
+    'reorderBatch',
+  ]),
+);
+
+guardMethods(ProviderService, {
+  create: (input) => assertUserOwnedProvider(input.providerId),
+  update: (id, input) => {
+    if (
+      id === CLOUD_PROVIDER_ID &&
+      typeof input.isEnabled === 'boolean' &&
+      Object.keys(input).length === 1
+    )
+      return;
+    assertUserOwnedProvider(id);
+  },
+  replaceApiKeys: (id) => assertUserOwnedProvider(id),
+  updateApiKey: (id) => assertUserOwnedProvider(id),
+  delete: (id) => assertUserOwnedProvider(id),
+  batchUpsert: (inputs) => inputs.forEach((input) => assertUserOwnedProvider(input.providerId)),
+  reorder: (id, anchor) => {
+    assertUserOwnedProvider(id);
+    assertProviderOrderAnchorAllowed(anchor);
+  },
+  reorderBatch: (moves) =>
+    moves.forEach((move) => {
+      assertUserOwnedProvider(move.id);
+      assertProviderOrderAnchorAllowed(move.anchor);
+    }),
+});
 
 export const providerService = new ProviderService();
 

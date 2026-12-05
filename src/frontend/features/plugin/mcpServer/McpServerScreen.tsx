@@ -10,14 +10,20 @@ import {
 } from '@cherrystudio/ui/components';
 import { useQueryClient } from '@tanstack/react-query';
 import { clearInitialURL } from 'expo-linking';
-import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import * as WebBrowser from 'expo-web-browser';
+import {
+  Redirect,
+  useFocusEffect,
+  useLocalSearchParams,
+  usePreventRemove,
+  useRouter,
+} from 'expo-router';
 import { type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Text, View } from 'react-native';
+import { Keyboard, Text, View } from 'react-native';
 
 import { RouteHeader, type HeaderToolbarAction } from '@/frontend/appShell/header';
 import { PluginIcon } from '@/frontend/components/PluginIcon';
+import { PolicyEditable, PolicyGroup, PolicyScope } from '@/frontend/components/Policy';
 import { queryKeys, useBackendModule } from '@/frontend/data';
 import { useMcpIcon } from '@/frontend/hooks/mcp/useMcpIcon';
 import {
@@ -25,27 +31,29 @@ import {
   useMcpServerMutations,
   useMcpServerRuntimeSummaries,
 } from '@/frontend/hooks/mcp/useMcpServers';
+import { openAuthBrowserSession } from '@/frontend/utils/openExternalUrl';
 import type { McpServerRuntimeSummary } from '@/shared/contracts';
-import { McpAuthorizationError, McpRedirectError } from '@/shared/contracts/mcp';
+import { McpAuthorizationError } from '@/shared/contracts/mcp';
 import { loggerService } from '@/shared/core/logger/LoggerService';
 import { DataApiError, ErrorCode } from '@/shared/data/api/errors';
-import type { McpServer } from '@/shared/data/types/mcpServer';
+import { managedResourcePolicy } from '@/shared/data/managedPolicy';
+import type { McpServer, RemoteMcpServer } from '@/shared/data/types/mcpServer';
 
 import { PluginPage } from '../components/PluginPage';
 import { McpToolsSection } from './components/McpToolsSection';
 import { parseMcpHeaders, serializeMcpHeaders } from './mcpHeaders';
+import {
+  describeMcpError,
+  hasMcpUnsavedChanges,
+  type McpServerFormValues,
+  resolveMcpServerName,
+} from './mcpServerForm';
 
 const logger = loggerService.withContext('McpServerScreen');
 
 const NEW_SERVER_SENTINEL = 'new';
 
-type McpServerFormState = {
-  authorization: 'headers' | 'oauth';
-  clientId: string;
-  endpointUrl: string;
-  headers: string;
-  name: string;
-};
+type McpServerFormState = McpServerFormValues;
 
 export function McpServerScreen() {
   const { serverId: rawServerId } = useLocalSearchParams<{ serverId?: string }>();
@@ -65,13 +73,14 @@ export function McpServerScreen() {
 
   if (!isCreating && error) {
     const isNotFound = error instanceof DataApiError && error.code === ErrorCode.NOT_FOUND;
+    const failure = describeMcpError(error, 'load');
     return (
       <McpServerStateScreen>
         {isNotFound ? (
           <ContentState.Empty title={t('settings.mcp.detail.notFound')} />
         ) : (
           <ContentState.Error
-            description={error instanceof Error ? error.message : String(error)}
+            description={t(failure.summaryKey, failure.summaryParams)}
             primaryAction={{
               children: t('settings.mcp.retry'),
               onPress: () => void refetch(),
@@ -99,8 +108,115 @@ export function McpServerScreen() {
     );
   }
 
+  // A delivered server opens read-only.
   return (
-    <McpServerEditor key={server?.id ?? NEW_SERVER_SENTINEL} server={server} serverId={serverId} />
+    <PolicyScope policy={managedResourcePolicy(server)}>
+      <PolicyEditable
+        field="server"
+        fallback={server ? <ManagedMcpServerDetail server={server} /> : null}
+      >
+        <McpServerEditor
+          key={server?.id ?? NEW_SERVER_SENTINEL}
+          server={server}
+          serverId={serverId}
+        />
+      </PolicyEditable>
+    </PolicyScope>
+  );
+}
+
+/**
+ * A server the enterprise server delivers, laid out like the editor with everything locked. Its
+ * headers can carry credentials, so they stay withheld and the address shows only its origin.
+ * Nothing on the page can change, so there is no save action or menu.
+ */
+function ManagedMcpServerDetail({ server }: { server: RemoteMcpServer }) {
+  const { t } = useTranslation();
+  const summaryServers = useMemo(() => [server], [server]);
+  const { summaries } = useMcpServerRuntimeSummaries(summaryServers);
+
+  return (
+    <>
+      <RouteHeader title={server.name} />
+      <PluginPage testID="mcp-server">
+        <McpServerIdentity server={server} summary={summaries[server.id]} />
+        <PolicyGroup>
+          <View className="gap-4 px-4 pt-3 pb-2">
+            <FormField label={t('settings.mcp.oauth.authentication')}>
+              <Tabs
+                items={[
+                  { value: 'headers', label: t('settings.mcp.fields.headers') },
+                  { value: 'oauth', label: 'OAuth' },
+                ]}
+                onValueChange={ignoreChange}
+                value={server.oauth ? 'oauth' : 'headers'}
+              />
+            </FormField>
+            <FormField label={t('settings.mcp.fields.endpointUrl')}>
+              <Input
+                accessibilityLabel={t('settings.mcp.fields.endpointUrl')}
+                value={getEndpointOrigin(server.endpointUrl)}
+              />
+            </FormField>
+            <FormField label={t('settings.mcp.fields.headers')}>
+              <Input
+                accessibilityLabel={t('settings.mcp.fields.headers')}
+                placeholder={t('enterprise.managed.hidden')}
+                value=""
+              />
+            </FormField>
+          </View>
+          <McpToolsSection onToggleTool={ignoreChange} server={server} />
+        </PolicyGroup>
+      </PluginPage>
+    </>
+  );
+}
+
+function ignoreChange() {}
+
+function McpServerIdentity({
+  server,
+  summary,
+}: {
+  server: McpServer;
+  summary: McpServerRuntimeSummary | undefined;
+}) {
+  const { t } = useTranslation();
+  const mcpIcon = useMcpIcon();
+  const status = getServerStatus(server, summary);
+
+  return (
+    <View className="flex-row items-center gap-4">
+      <PluginIcon size="large" source={mcpIcon} />
+      <View className="min-w-0 flex-1 gap-1">
+        <View className="min-w-0 flex-row items-center gap-2">
+          <Text
+            accessibilityRole="header"
+            className="shrink text-2xl font-semibold text-foreground"
+            numberOfLines={1}
+          >
+            {server.name}
+          </Text>
+        </View>
+        <Text className="text-sm text-muted-foreground">
+          <Text
+            className={
+              status === 'connected'
+                ? 'text-success'
+                : status === 'error'
+                  ? 'text-error'
+                  : 'text-muted-foreground'
+            }
+          >
+            {t(`settings.mcp.list.status.${status}`)}
+          </Text>
+          {summary?.toolCount === undefined
+            ? null
+            : ` · ${t('settings.mcp.list.toolCount', { count: summary.toolCount })}`}
+        </Text>
+      </View>
+    </View>
   );
 }
 
@@ -139,6 +255,7 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
 
   const [form, setForm] = useState<McpServerFormState>(() => createFormState(server));
   const [isSaving, setIsSaving] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   // Discovery can outlast the user's patience; once they leave, going back would pop their next page.
   const isFocused = useRef(false);
   useFocusEffect(
@@ -150,13 +267,23 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
     }, []),
   );
   const savedForm = createFormState(server);
-  const isDirty =
-    isCreating ||
-    form.name !== savedForm.name ||
-    form.endpointUrl !== savedForm.endpointUrl ||
-    form.headers !== savedForm.headers ||
-    form.authorization !== savedForm.authorization ||
-    form.clientId !== savedForm.clientId;
+  const hasUnsavedChanges = hasMcpUnsavedChanges(form, savedForm, isCreating);
+  const isDirty = isCreating || hasUnsavedChanges;
+  const isBusy = isSaving || isCreateMutationPending || isUpdating;
+  const allowLeave = usePreventRemove(!leaving && (isBusy || hasUnsavedChanges), ({ repeat }) => {
+    if (isBusy) return;
+    Keyboard.dismiss();
+    alert.confirm({
+      confirmLabel: t('common.discard'),
+      description: t('settings.mcp.discard.message'),
+      onConfirm: () => {
+        setLeaving(true);
+        repeat();
+      },
+      role: 'destructive',
+      title: t('settings.mcp.discard.title'),
+    });
+  });
 
   const updateField = useCallback(
     <TKey extends keyof McpServerFormState>(key: TKey, value: McpServerFormState[TKey]) => {
@@ -173,6 +300,7 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
         return;
       }
 
+      let connecting = false;
       try {
         setIsSaving(true);
         const needsOAuth =
@@ -193,7 +321,7 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
             return;
           }
           try {
-            const result = await WebBrowser.openAuthSessionAsync(
+            const result = await openAuthBrowserSession(
               attempt.authorizationUrl,
               attempt.redirectUrl,
             );
@@ -209,8 +337,13 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
               queryKey: queryKeys.mcpServers.tools(connected.id),
             });
             if (isFocused.current) {
-              if (isCreating) router.back();
-              else setForm(createFormState(connected));
+              if (isCreating) {
+                setLeaving(true);
+                allowLeave();
+                router.back();
+              } else {
+                setForm(createFormState(connected));
+              }
             }
           } finally {
             mcp.cancelOAuth(attempt.attemptId);
@@ -224,36 +357,43 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
           // Show the stored values, including a name filled in from the endpoint.
           setForm({ ...form, ...dto.value, headers: serializeMcpHeaders(dto.value.headers) });
         } else {
+          connecting = true;
           const serverInfo = await mcp.getServerInfo({
             endpointUrl: dto.value.endpointUrl,
             headers: dto.value.headers,
           });
-          const name = serverInfo.title?.trim() || serverInfo.name.trim() || dto.value.name;
+          connecting = false;
+          const name = resolveMcpServerName(form.name, serverInfo, dto.value.name);
+          // A failed save leaves the resolved name editable instead of repeating a hidden collision.
+          if (isFocused.current) setForm((current) => ({ ...current, name }));
           await createServer({ ...dto.value, isEnabled: true, name });
           // The new server joins the Plugins page's MCP group; opening it from there edits it.
-          if (isFocused.current) router.back();
+          if (isFocused.current) {
+            setLeaving(true);
+            allowLeave();
+            router.back();
+          }
         }
       } catch (error) {
-        if (error instanceof McpAuthorizationError) {
-          if (error.code !== 'cancelled')
-            toast.show({ label: t(`settings.mcp.oauth.errors.${error.code}`), variant: 'danger' });
+        if (error instanceof McpAuthorizationError && error.code === 'cancelled') {
           return;
         }
-        if (error instanceof McpRedirectError) {
-          toast.show({
-            label: t('settings.mcp.toast.redirected', { url: error.location }),
-            variant: 'danger',
-          });
-          return;
-        }
-        logger.error('Failed to save MCP server', error as Error);
-        toast.show({ label: t('settings.mcp.toast.saveFailed'), variant: 'danger' });
+        const failure = describeMcpError(error, connecting ? 'connect' : 'save');
+        logger.error(connecting ? 'Failed to connect MCP server' : 'Failed to save MCP server', {
+          detail: failure.technicalDetail,
+          error,
+        });
+        toast.show({
+          label: t(failure.summaryKey, failure.summaryParams),
+          variant: 'danger',
+        });
       } finally {
         setIsSaving(false);
       }
     },
     [
       alert,
+      allowLeave,
       createServer,
       form,
       isCreating,
@@ -327,6 +467,8 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
     }
 
     const deletion = deleteServer(serverId);
+    setLeaving(true);
+    allowLeave();
     router.back();
     void deletion
       .then(() => {
@@ -336,9 +478,8 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
         logger.error('Failed to delete MCP server', error as Error);
         toast.show({ label: t('settings.mcp.toast.deleteFailed'), variant: 'danger' });
       });
-  }, [deleteServer, router, serverId, t, toast]);
+  }, [allowLeave, deleteServer, router, serverId, t, toast]);
 
-  const isBusy = isSaving || isCreateMutationPending || isUpdating;
   const serverActions = useMemo<HeaderToolbarAction[] | undefined>(
     () =>
       server
@@ -379,7 +520,6 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
     [alert, handleDelete, handleToggleServer, isBusy, isDeleting, server, t],
   );
 
-  const status = server ? getServerStatus(server, summary) : undefined;
   const showHttpWarning = form.endpointUrl.trim().toLowerCase().startsWith('http://');
 
   return (
@@ -402,38 +542,23 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
         }
         testID="mcp-server"
       >
-        <View className="flex-row items-center gap-4">
-          <PluginIcon size="large" source={mcpIcon} />
-          <View className="min-w-0 flex-1 gap-1">
-            <Text
-              accessibilityRole="header"
-              className="text-2xl font-semibold text-foreground"
-              numberOfLines={1}
-            >
-              {server ? server.name : t('settings.mcp.defaultName')}
-            </Text>
-            {status ? (
-              <Text className="text-sm text-muted-foreground">
-                <Text
-                  className={
-                    status === 'connected'
-                      ? 'text-success'
-                      : status === 'error'
-                        ? 'text-error'
-                        : 'text-muted-foreground'
-                  }
-                >
-                  {t(`settings.mcp.list.status.${status}`)}
-                </Text>
-                {summary?.toolCount === undefined
-                  ? null
-                  : ` · ${t('settings.mcp.list.toolCount', { count: summary.toolCount })}`}
+        {server ? (
+          <McpServerIdentity server={server} summary={summary} />
+        ) : (
+          <View className="flex-row items-center gap-4">
+            <PluginIcon size="large" source={mcpIcon} />
+            <View className="min-w-0 flex-1 gap-1">
+              <Text
+                accessibilityRole="header"
+                className="text-2xl font-semibold text-foreground"
+                numberOfLines={1}
+              >
+                {t('settings.mcp.defaultName')}
               </Text>
-            ) : (
               <Text className="text-sm text-muted-foreground">{t('plugins.custom.summary')}</Text>
-            )}
+            </View>
           </View>
-        </View>
+        )}
         <View className="gap-4">
           <FormField label={t('settings.mcp.oauth.authentication')}>
             <Tabs
@@ -476,17 +601,16 @@ function McpServerEditor({ server, serverId }: { server?: McpServer; serverId?: 
               ) : null}
             </FormField>
           ) : null}
-          {!isCreating ? (
-            <FormField label={t('settings.mcp.fields.name')}>
-              <Input
-                accessibilityLabel={t('settings.mcp.fields.name')}
-                autoCorrect={false}
-                onChangeText={(value) => updateField('name', value)}
-                placeholder={t('settings.mcp.fields.name')}
-                value={form.name}
-              />
-            </FormField>
-          ) : null}
+          <FormField label={t('settings.mcp.fields.name')}>
+            <Input
+              accessibilityLabel={t('settings.mcp.fields.name')}
+              autoCorrect={false}
+              editable={!isBusy}
+              onChangeText={(value) => updateField('name', value)}
+              placeholder={t('settings.mcp.fields.name')}
+              value={form.name}
+            />
+          </FormField>
           <FormField label={t('settings.mcp.fields.endpointUrl')}>
             <Input
               accessibilityLabel={t('settings.mcp.fields.endpointUrl')}
@@ -543,6 +667,15 @@ function getServerStatus(
     return 'disabled';
   }
   return summary?.state ?? 'connecting';
+}
+
+/** Paths and query strings can carry tokens; the origin is enough to recognize the server. */
+function getEndpointOrigin(endpointUrl: string): string {
+  try {
+    return new URL(endpointUrl).origin;
+  } catch {
+    return '';
+  }
 }
 
 function createFormState(server?: McpServer): McpServerFormState {

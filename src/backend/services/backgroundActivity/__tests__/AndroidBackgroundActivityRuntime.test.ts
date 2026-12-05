@@ -119,6 +119,7 @@ beforeEach(async () => {
   } as notifications.NotificationPermissionsStatus);
   runtime = new AndroidBackgroundActivityRuntime(environment);
   await runtime._doInit();
+  await runtime._doAllReady();
 });
 
 afterEach(async () => {
@@ -127,7 +128,26 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
-test('retires cancelled startup registrations without stopping or clearing a replacement', async () => {
+test('defers native listener registration and notification sweep from initialization to all-ready', async () => {
+  await runtime._doStop();
+  jest.clearAllMocks();
+  const coldRuntime = new AndroidBackgroundActivityRuntime(environment);
+  try {
+    await coldRuntime._doInit();
+    expect(native.on).not.toHaveBeenCalled();
+    expect(AppState.addEventListener).not.toHaveBeenCalled();
+    expect(mockTaskNative.clearBackgroundTaskNotifications).not.toHaveBeenCalled();
+
+    await coldRuntime._doAllReady();
+    expect(native.on).toHaveBeenCalledTimes(2);
+    expect(AppState.addEventListener).toHaveBeenCalledTimes(1);
+    expect(mockTaskNative.clearBackgroundTaskNotifications).toHaveBeenCalledTimes(1);
+  } finally {
+    await coldRuntime._doStop();
+  }
+});
+
+test('retires cancelled all-ready registrations without stopping or clearing a replacement', async () => {
   await runtime._doStop();
   runtime = new AndroidBackgroundActivityRuntime(environment);
   let finishSweep!: () => void;
@@ -141,34 +161,40 @@ test('retires cancelled startup registrations without stopping or clearing a rep
       finishSweep = resolve;
     });
   });
-  const controller = new AbortController();
-  const initializing = runtime._doInit(controller.signal);
+  await runtime._doInit();
+  const allReady = runtime._doAllReady();
   await sweeping;
-  controller.abort(new Error('Host replaced'));
+  const stopping = runtime._doStop();
   expect(listeners.size).toBe(0);
   expect(serviceStoppedListeners.size).toBe(0);
 
   const replacement = new AndroidBackgroundActivityRuntime(environment);
   try {
     await replacement._doInit();
+    await replacement._doAllReady();
     replacement.acquire('replacement');
     await flush();
     expect(running).toBe(true);
     const stopCalls = native.stop.mock.calls.length;
     finishSweep();
-    await expect(initializing).rejects.toThrow('Host replaced');
-    await runtime._doStop();
+    await allReady;
+    await stopping;
 
     expect(native.stop).toHaveBeenCalledTimes(stopCalls);
     expect(running).toBe(true);
   } finally {
     finishSweep();
-    await initializing.catch(() => {});
+    await allReady.catch(() => {});
+    await stopping.catch(() => {});
     await replacement._doStop();
   }
 });
 
 test('a failed service start leaves work running unprotected and retries after the next foreground entry', async () => {
+  notices.getPermissionsAsync.mockResolvedValue({
+    status: 'undetermined',
+    granted: false,
+  } as notifications.NotificationPermissionsStatus);
   native.start.mockRejectedValueOnce(new Error('Native service admission failed'));
   const interrupted = jest.fn();
   const surface = runtime.createPresenter<BackgroundReplyActivityProps>().start(props('preparing'));
@@ -198,7 +224,56 @@ test('a failed start does not block protection for work admitted after the unpro
   expect(running).toBe(true);
 });
 
+test.each(['foreground', 'replacement lease'] as const)(
+  'retries when %s arrives before the pending native start rejects',
+  async (trigger) => {
+    const interrupted = jest.fn();
+    const lease = runtime.acquire('chat', interrupted);
+    native.start.mockImplementationOnce(async () => {
+      if (trigger === 'foreground') {
+        setAppState('background');
+        setAppState('active');
+      } else {
+        lease.release();
+        runtime.acquire('next-task', interrupted);
+      }
+      throw new Error('Native admission refused');
+    });
+    await flush();
+
+    expect(native.start).toHaveBeenCalledTimes(2);
+    expect(runtime.getStatus()).toBe('active');
+    expect(interrupted).not.toHaveBeenCalled();
+  },
+);
+
+test('coalesces foreground return and a replacement lease before retrying a refused start', async () => {
+  const lease = runtime.acquire('chat');
+  native.start
+    .mockImplementationOnce(async () => {
+      setAppState('background');
+      setAppState('active');
+      lease.release();
+      runtime.acquire('next-task');
+      throw new Error('First refusal');
+    })
+    .mockRejectedValueOnce(new Error('Retry refused'));
+  await flush();
+  expect(native.start).toHaveBeenCalledTimes(2);
+  expect(runtime.getStatus()).toBe('limited');
+
+  setAppState('background');
+  setAppState('active');
+  await flush();
+  expect(native.start).toHaveBeenCalledTimes(3);
+  expect(runtime.getStatus()).toBe('active');
+});
+
 test('returning while the service runs requests permission skipped during startup', async () => {
+  notices.getPermissionsAsync.mockResolvedValue({
+    status: 'undetermined',
+    granted: false,
+  } as notifications.NotificationPermissionsStatus);
   native.start.mockImplementationOnce(async () => {
     running = true;
     setAppState('background');
@@ -213,6 +288,10 @@ test('returning while the service runs requests permission skipped during startu
 });
 
 test('a notification update failure does not interrupt a service that is still running', async () => {
+  notices.getPermissionsAsync.mockResolvedValue({
+    status: 'undetermined',
+    granted: false,
+  } as notifications.NotificationPermissionsStatus);
   const interrupted = jest.fn();
   native.updateNotification.mockRejectedValueOnce(new Error('Update failed'));
   runtime.acquire('chat', interrupted);
@@ -223,6 +302,10 @@ test('a notification update failure does not interrupt a service that is still r
 });
 
 test('returning retries a failed permission request without repeatedly prompting after denial', async () => {
+  notices.getPermissionsAsync.mockResolvedValue({
+    status: 'undetermined',
+    granted: false,
+  } as notifications.NotificationPermissionsStatus);
   notices.requestPermissionsAsync.mockRejectedValueOnce(
     new Error('Permission activity unavailable'),
   );
@@ -290,6 +373,10 @@ test('work admitted while hidden runs unprotected until the app returns, then co
 });
 
 test('notification permission denial does not stop execution and the prompt follows service start', async () => {
+  notices.getPermissionsAsync.mockResolvedValue({
+    status: 'undetermined',
+    granted: false,
+  } as notifications.NotificationPermissionsStatus);
   expect(notices.requestPermissionsAsync).not.toHaveBeenCalled();
   runtime.acquire('chat');
   await flush();
@@ -298,6 +385,20 @@ test('notification permission denial does not stop execution and the prompt foll
     notices.requestPermissionsAsync.mock.invocationCallOrder[0]!,
   );
 });
+
+test.each(['denied', 'granted'] as const)(
+  'does not repeat a %s notification decision from setup',
+  async (status) => {
+    notices.getPermissionsAsync.mockResolvedValue({
+      status,
+      granted: status === 'granted',
+    } as notifications.NotificationPermissionsStatus);
+    runtime.acquire('chat');
+    await flush();
+    expect(running).toBe(true);
+    expect(notices.requestPermissionsAsync).not.toHaveBeenCalled();
+  },
+);
 
 test('the service task cannot later auto-stop a replacement when the old service is released', async () => {
   const first = runtime.acquire('first');

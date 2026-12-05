@@ -1,3 +1,4 @@
+import { installDiagnosticContextReader } from '@/backend/utils/diagnosticContext';
 import {
   createLogRecord,
   flushLogWriter,
@@ -9,9 +10,7 @@ import { createDiagnosticLogWriter } from '../diagnosticRecording';
 const mockFiles = new Map<string, number>();
 const mockCreate = jest.fn();
 const mockList = jest.fn((): { name: string }[] => []);
-const mockAppend = jest.fn((file: { name: string }, bytes: Uint8Array) => {
-  mockFiles.set(file.name, (mockFiles.get(file.name) ?? 0) + bytes.length);
-});
+const mockAppend = jest.fn<void, [file: { name: string }, bytes: Uint8Array]>();
 
 jest.mock('expo-file-system', () => ({
   File: class {
@@ -51,13 +50,44 @@ function persisted() {
 }
 
 beforeEach(() => {
+  installDiagnosticContextReader(() => ({}));
   jest.useFakeTimers();
   jest.setSystemTime(new Date('2026-10-17T12:00:00Z'));
   mockFiles.clear();
   mockCreate.mockClear();
   mockList.mockReset();
   mockList.mockReturnValue([]);
-  mockAppend.mockClear();
+  mockAppend.mockReset().mockImplementation((file, bytes) => {
+    mockFiles.set(file.name, (mockFiles.get(file.name) ?? 0) + bytes.length);
+  });
+});
+
+test('captures context before buffering and keeps identity/version changes out of the same repeat group', () => {
+  let context = { accountSubjectId: 'user-a', appVersion: '0.5.0' };
+  installDiagnosticContextReader(() => context);
+  const writer = createDiagnosticLogWriter();
+  writer(startup(1));
+  context = { accountSubjectId: 'user-b', appVersion: '0.5.0' };
+  writer.flush?.();
+  expect(persisted()[0].environment.accountSubjectId).toBe('user-a');
+
+  const error = createLogRecord('error', 'HTTP request failed.', 'HttpTransport', {}, []);
+  writer(error);
+  writer(error);
+  context = { accountSubjectId: 'user-c', appVersion: '0.5.0' };
+  writer(error);
+  writer(error);
+  context = { accountSubjectId: 'user-c', appVersion: '0.5.1' };
+  writer(error);
+  writer(error);
+  writer.flush?.();
+  const summaries = persisted().filter((record) => record.repetition);
+  expect(summaries.map((record) => record.environment)).toEqual([
+    { accountSubjectId: 'user-b', appVersion: '0.5.0' },
+    { accountSubjectId: 'user-c', appVersion: '0.5.0' },
+    { accountSubjectId: 'user-c', appVersion: '0.5.1' },
+  ]);
+  expect(summaries.map((record) => record.repetition.count)).toEqual([1, 1, 1]);
 });
 
 afterEach(() => {
@@ -72,8 +102,11 @@ test('batches a startup burst without file I/O at each milestone or losing indiv
   expect(mockCreate).not.toHaveBeenCalled();
   expect(mockList).not.toHaveBeenCalled();
 
-  jest.advanceTimersByTime(100);
+  jest.advanceTimersByTime(99);
+  expect(mockAppend).not.toHaveBeenCalled();
+  jest.advanceTimersByTime(1);
   expect(mockAppend).toHaveBeenCalledTimes(1);
+  expect(mockList).toHaveBeenCalledTimes(1);
   expect(persisted().map((record) => record.facts.durationMs)).toEqual(
     Array.from({ length: 60 }, (_, index) => index),
   );
@@ -122,6 +155,7 @@ test('bounds buffered bytes while preserving every event in a large burst', () =
   for (let index = 0; index < 1000; index += 1) writer(startup(index));
   expect(mockAppend).toHaveBeenCalled();
   writer.flush?.();
+  expect(mockList).toHaveBeenCalledTimes(1);
   expect(mockAppend.mock.calls.every(([, bytes]) => bytes.length <= 64 * 1024)).toBe(true);
   expect(persisted().map((record) => record.facts.durationMs)).toEqual(
     Array.from({ length: 1000 }, (_, index) => index),
@@ -134,6 +168,7 @@ test('keeps batches within the file size limit and the event UTC day', () => {
   writer(startup(1));
   jest.setSystemTime(new Date('2026-10-18T00:00:00Z'));
   writer(startup(2));
+  expect(mockAppend.mock.calls.map(([file]) => file.name)).toEqual(['app-error.2026-10-17.log.1']);
   writer.flush?.();
   expect(mockAppend.mock.calls.map(([file]) => file.name)).toEqual([
     'app-error.2026-10-17.log.1',
@@ -149,6 +184,7 @@ test('keeps a failed timer batch available to the next explicit flush', () => {
     throw new Error('disk unavailable');
   });
   expect(() => jest.advanceTimersByTime(100)).not.toThrow();
+  expect(mockAppend).toHaveBeenCalledTimes(1);
   mockAppend.mockClear();
   writer.flush?.();
   expect(persisted().map((record) => record.facts.durationMs)).toEqual([1]);

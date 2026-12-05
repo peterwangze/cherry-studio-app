@@ -2,6 +2,7 @@ const { readdirSync } = require('node:fs');
 const path = require('node:path');
 const expoConfig = require('eslint-config-expo/flat');
 const { defineConfig } = require('eslint/config');
+const [todoConfig] = require('./eslint.todo.config');
 
 const projectRoot = path.dirname(require.resolve('./package.json'));
 
@@ -122,7 +123,21 @@ const tombstonePatterns = [
   },
 ];
 
+const directExpoHapticsImport = {
+  name: 'expo-haptics',
+  message:
+    'Use haptics or triggerHaptic from @cherrystudio/ui/haptics for cross-platform feedback.',
+};
+
+const directExpoWebBrowserImport = {
+  name: 'expo-web-browser',
+  message:
+    'Use openExternalUrl, openInAppBrowser, or openAuthBrowserSession from @/frontend/utils/openExternalUrl.',
+};
+
 const retiredImports = [
+  directExpoHapticsImport,
+  directExpoWebBrowserImport,
   {
     name: 'heroui-native/toast',
     message: 'Use Toast and useToast from @cherrystudio/ui/components.',
@@ -147,6 +162,13 @@ const retiredImports = [
     message:
       'Resource interfaces moved to shared/data; Backend now contains workflow/session modules only.',
   },
+];
+
+// Pre-existing callers predating `@cherrystudio/ui/haptics`. Do not add new files; shrink by migrating.
+const legacyDirectHapticsFiles = [
+  'src/frontend/components/ModelPicker/components/ModelPickerFastScroller.tsx',
+  'src/frontend/features/chat/components/ChatInput/effortSlider/components/EffortSlider.tsx',
+  'src/frontend/features/chat/voice/DictationCancelAction.tsx',
 ];
 
 const aliasRoots = (roots) =>
@@ -175,16 +197,64 @@ const frontendPublicSurfaceZones = [
     message:
       'Import ModelPicker UI from @/frontend/components/ModelPicker or capability badges from its /badges entry.',
   },
+  {
+    target: [
+      'src/app',
+      'src/frontend/!(components)/**/*',
+      'src/frontend/components/!(AgentEditor)/**/*',
+    ],
+    from: [
+      'src/frontend/components/AgentEditor/AgentEditor.tsx',
+      'src/frontend/components/AgentEditor/components',
+      'src/frontend/components/AgentEditor/hooks',
+      'src/frontend/components/AgentEditor/utils',
+    ],
+    message: 'Import the shared Agent form from @/frontend/components/AgentEditor.',
+  },
+  {
+    target: [
+      'src/app',
+      'src/bootstrap/runtime',
+      'src/frontend/!(appShell)/**/*',
+      'src/frontend/appShell/!(navigationShell)/**/*',
+    ],
+    from: 'src/frontend/appShell/navigationShell',
+    except: ['./index.ts', './state.ts'],
+    message:
+      'Import navigation shell UI from @/frontend/appShell/navigationShell or state and layout contracts from @/frontend/appShell/navigationShell/state.',
+  },
+];
+
+const backendPublicSurfaceZones = [
+  {
+    target: [
+      'src/bootstrap',
+      'src/backend/!(ai)/**/*',
+      'src/backend/ai/!(agent)/**/*',
+      'src/backend/ai/agent/!(diagnostics)/**/*',
+    ],
+    from: 'src/backend/ai/agent/diagnostics',
+    except: ['./index.ts'],
+    message:
+      'Import the diagnostic Agent from @/backend/ai/agent/diagnostics; its definition and tool adapters are private.',
+  },
 ];
 
 // Reuse the same layer declarations for resolved paths, so relative imports,
 // @src aliases, re-exports, require(), and dynamic imports cannot bypass them.
-const restrictedImportRules = (patterns, zones = []) => ({
+const eagerReExport = {
+  selector: 'ExportAllDeclaration',
+  message:
+    'Star re-exports eagerly load their modules during startup. Use named re-exports so Metro can load modules on first use.',
+};
+
+const restrictedImportRules = (patterns, zones = [], syntax = [eagerReExport]) => ({
   '@typescript-eslint/no-restricted-imports': ['error', { patterns }],
   // Package restrictions have no app-local target for no-restricted-paths.
   // Apply their same regex to literal import()/require() loads as well.
   'no-restricted-syntax': [
-    patterns.some((pattern) => pattern.regex) ? 'error' : 'off',
+    syntax.length || patterns.some((pattern) => pattern.regex) ? 'error' : 'off',
+    ...syntax,
     ...patterns
       .filter((pattern) => pattern.regex)
       .map(({ regex, message }) => {
@@ -207,6 +277,7 @@ const restrictedImportRules = (patterns, zones = []) => ({
       basePath: projectRoot,
       zones: [
         ...frontendPublicSurfaceZones,
+        ...backendPublicSurfaceZones,
         ...patterns.flatMap((pattern) =>
           (pattern.group ?? [])
             .filter((entry) => entry.startsWith('@/') && !entry.includes('*'))
@@ -222,9 +293,9 @@ const restrictedImportRules = (patterns, zones = []) => ({
   ],
 });
 
-const restrictedImports = (files, patterns, zones) => ({
+const restrictedImports = (files, patterns, zones, syntax) => ({
   files,
-  rules: restrictedImportRules(patterns, zones),
+  rules: restrictedImportRules(patterns, zones, syntax),
 });
 
 const layerPattern = (roots, message) => ({
@@ -239,6 +310,11 @@ const layerPattern = (roots, message) => ({
 const backendLayer = layerPattern(
   ['app', 'bootstrap', 'frontend'],
   'Backend may depend only on backend and shared modules. Bootstrap owns cross-layer assembly.',
+);
+
+const enterpriseIsolation = layerPattern(
+  ['backend/services/enterprise'],
+  'Enterprise implementations stay behind shared contracts. Only bootstrap and service registration assemble them.',
 );
 
 const backendServicesLayer = {
@@ -358,23 +434,109 @@ const sharedFrontendDirectories = [
   'src/frontend/utils/**/*.{ts,tsx}',
 ];
 
+const toSortedRestriction = {
+  property: 'toSorted',
+  message: 'Hermes lacks Array.prototype.toSorted. Sort a copy with [...items].sort().',
+};
+
+const pageRawSchedulingMessage = {
+  setTimeout:
+    'Do not call raw setTimeout in page code. Use useDebouncedValue, useTransientValue, createDebouncedAction, createScheduledFlush, or yieldToRuntime from shared building blocks.',
+  setInterval:
+    'Do not call raw setInterval in page code. Use useElapsedTime or a shared hook in src/frontend/hooks.',
+  requestAnimationFrame:
+    'Do not call raw requestAnimationFrame in page code. Prefer declarative layout/state, or use useNextFrame / createFrameLoop.',
+};
+
+const pageRawSchedulingPropertyRestrictions = ['globalThis', 'window', 'global'].flatMap((object) =>
+  Object.entries(pageRawSchedulingMessage).map(([property, message]) => ({
+    object,
+    property,
+    message,
+  })),
+);
+
+const pageUseEffectMessage =
+  'Do not add raw useEffect in page code. Derive state during render, handle actions in event callbacks, read latest values in effects with useEffectEvent, subscribe with useSyncExternalStore, or extract a reusable hook under src/frontend/hooks (use useAsyncAction for abortable single-flight or latest-wins async actions).';
+
+const isEffectProperty = (node, computed = false) =>
+  (computed || node?.type === 'Literal' ? node?.value : node?.name) === 'useEffect';
+
+const pageEffectPlugin = {
+  rules: {
+    'no-use-effect': {
+      meta: { schema: [] },
+      create(context) {
+        const { sourceCode } = context;
+        const report = (node) => context.report({ node, message: pageUseEffectMessage });
+        return {
+          ImportDeclaration(node) {
+            if (node.source.value !== 'react') return;
+            for (const specifier of node.specifiers) {
+              if (specifier.type === 'ImportSpecifier') {
+                if (isEffectProperty(specifier.imported)) report(specifier);
+                continue;
+              }
+              const [binding] = sourceCode.getDeclaredVariables(specifier);
+              for (const { identifier } of binding?.references ?? []) {
+                const access = identifier.parent;
+                if (
+                  access.type === 'MemberExpression' &&
+                  access.object === identifier &&
+                  isEffectProperty(access.property, access.computed)
+                ) {
+                  report(access);
+                }
+                const destructured =
+                  access.type === 'VariableDeclarator' && access.init === identifier
+                    ? access.id
+                    : access.type === 'AssignmentExpression' && access.right === identifier
+                      ? access.left
+                      : undefined;
+                if (destructured?.type !== 'ObjectPattern') continue;
+                for (const property of destructured.properties) {
+                  if (
+                    property.type === 'Property' &&
+                    isEffectProperty(property.key, property.computed)
+                  )
+                    report(property);
+                }
+              }
+            }
+          },
+          ExportNamedDeclaration(node) {
+            if (node.source?.value !== 'react') return;
+            for (const specifier of node.specifiers) {
+              if (isEffectProperty(specifier.local)) report(specifier);
+            }
+          },
+        };
+      },
+    },
+  },
+};
+
 module.exports = defineConfig([
   expoConfig,
   {
+    plugins: todoConfig.plugins,
     rules: {
+      ...todoConfig.rules,
       // Reanimated SharedValue.value mutation is idiomatic inside worklets and
       // gesture callbacks, but the React Compiler rule cannot distinguish it.
       'react-hooks/immutability': 'off',
       // Jest runs on Node, which has toSorted, but the app's Hermes engine does not,
       // so a call passes tests and then throws on device.
-      'no-restricted-properties': [
-        'error',
-        {
-          property: 'toSorted',
-          message: 'Hermes lacks Array.prototype.toSorted. Sort a copy with [...items].sort().',
-        },
-      ],
+      'no-restricted-properties': ['error', toSortedRestriction],
     },
+  },
+  {
+    files: [
+      'src/**/*.{js,jsx,ts,tsx}',
+      'packages/ai-runtime/src/provider/**/*.{js,jsx,ts,tsx}',
+      'packages/ui/src/**/*.{js,jsx,ts,tsx}',
+    ],
+    rules: { 'no-restricted-syntax': ['error', eagerReExport] },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
@@ -393,6 +555,35 @@ module.exports = defineConfig([
         {
           paths: retiredImports,
           patterns: tombstonePatterns.filter((pattern) => pattern !== universalDataTombstone),
+        },
+      ],
+    },
+  },
+  {
+    name: 'legacy-direct-haptics-allowlist',
+    files: legacyDirectHapticsFiles,
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: retiredImports.filter((entry) => entry !== directExpoHapticsImport),
+          patterns: tombstonePatterns,
+        },
+      ],
+    },
+  },
+  {
+    name: 'open-external-url-web-browser-owner',
+    files: [
+      'src/frontend/utils/openExternalUrl.ts',
+      'src/frontend/utils/__tests__/openExternalUrl.test.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: retiredImports.filter((entry) => entry !== directExpoWebBrowserImport),
+          patterns: tombstonePatterns,
         },
       ],
     },
@@ -436,11 +627,16 @@ module.exports = defineConfig([
   {
     files: ['src/backend/**/*.{ts,tsx}'],
     ignores: [...piZoneFiles, ...aiSdkGenerationZoneFiles],
-    rules: restrictedImportRules([backendLayer, ...piIsolation, aiSdkGenerationPrivacy]),
+    rules: restrictedImportRules([
+      backendLayer,
+      enterpriseIsolation,
+      ...piIsolation,
+      aiSdkGenerationPrivacy,
+    ]),
   },
   // The facade and its own implementation are the inside of the generation
   // boundary; the Pi ban still applies to them.
-  restrictedImports(aiSdkGenerationZoneFiles, [backendLayer, ...piIsolation]),
+  restrictedImports(aiSdkGenerationZoneFiles, [backendLayer, enterpriseIsolation, ...piIsolation]),
   // The Agent Runtime contract and its FakeRuntime are process-local but must
   // stay independent of the application protocol, persistence, React, and Expo
   // (Runtime dependency rule and conformance item 11 in
@@ -454,6 +650,7 @@ module.exports = defineConfig([
     ],
     rules: restrictedImportRules([
       backendLayer,
+      enterpriseIsolation,
       runtimeContractLayer,
       sharedPlatformIndependence,
       ...piIsolation,
@@ -471,7 +668,12 @@ module.exports = defineConfig([
       'src/backend/ai/agent/runtime/pi/piModelResolver.ts',
       'src/backend/ai/agent/runtime/pi/PiProviderAccountAdapter.ts',
     ],
-    rules: restrictedImportRules([backendLayer, runtimeContractLayer, sharedPlatformIndependence]),
+    rules: restrictedImportRules([
+      backendLayer,
+      enterpriseIsolation,
+      runtimeContractLayer,
+      sharedPlatformIndependence,
+    ]),
   },
   // `piModelResolver.ts` bridges app model records to Pi; `PiProviderAccountAdapter`
   // bridges native account storage, fetch, and crypto. The model resolver
@@ -484,19 +686,23 @@ module.exports = defineConfig([
       'src/backend/ai/agent/runtime/pi/PiProviderAccountAdapter.ts',
       'src/backend/ai/agent/runtime/pi/__tests__/**/*.{ts,tsx}',
     ],
-    [backendLayer],
+    [backendLayer, enterpriseIsolation],
   ),
   restrictedImports(
     ['src/backend/services/**/*.{ts,tsx}'],
+    [backendLayer, enterpriseIsolation, backendServicesLayer, ...piIsolation],
+  ),
+  restrictedImports(
+    ['src/backend/services/enterprise/**/*.{ts,tsx}'],
     [backendLayer, backendServicesLayer, ...piIsolation],
   ),
   restrictedImports(
     ['src/backend/data/**/*.{ts,tsx}'],
-    [backendLayer, backendDataLayer, ...piIsolation],
+    [backendLayer, enterpriseIsolation, backendDataLayer, ...piIsolation],
   ),
   restrictedImports(
     ['src/backend/core/**/*.{ts,tsx}'],
-    [backendLayer, backendCoreLayer, ...piIsolation],
+    [backendLayer, enterpriseIsolation, backendCoreLayer, ...piIsolation],
   ),
   // Registration is assembly: this file names every concrete service class —
   // including the Pi Runtime binding — so it keeps only the backend layer rule.
@@ -515,6 +721,34 @@ module.exports = defineConfig([
     [frontendLayer, frontendImplementationPackages],
     frontendPageZones,
   ),
+  {
+    files: ['src/app/**/*.{ts,tsx}', 'src/frontend/features/**/*.{ts,tsx}'],
+    ignores: ['**/__tests__/**/*.{ts,tsx}', '**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        ...Object.entries(pageRawSchedulingMessage).map(([name, message]) => ({
+          name,
+          message,
+        })),
+      ],
+      // Flat-config blocks replace matching rules, so retain the global toSorted guard here.
+      'no-restricted-properties': [
+        'error',
+        toSortedRestriction,
+        ...pageRawSchedulingPropertyRestrictions,
+      ],
+    },
+  },
+  {
+    name: 'page-use-effect-guardrail',
+    files: ['src/app/**/*.{ts,tsx}', 'src/frontend/features/**/*.{ts,tsx}'],
+    ignores: ['**/__tests__/**/*.{ts,tsx}', '**/*.test.{ts,tsx}'],
+    plugins: { 'cherry-page': pageEffectPlugin },
+    rules: {
+      'cherry-page/no-use-effect': 'error',
+    },
+  },
   restrictedImports(['src/shared/**/*.{ts,tsx}'], [sharedLayer]),
   restrictedImports(
     ['src/shared/{contracts,data,utils}/**/*.{ts,tsx}'],
@@ -541,5 +775,6 @@ module.exports = defineConfig([
         message: 'Packages must not depend on app code.',
       },
     ],
+    [],
   ),
 ]);

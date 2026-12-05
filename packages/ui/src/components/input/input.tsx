@@ -8,6 +8,7 @@ import {
   StyleSheet,
   type TextInputProps,
   useWindowDimensions,
+  Text,
   View,
   type TextInputInstance,
 } from 'react-native';
@@ -23,8 +24,12 @@ import { useCSSVariable } from 'uniwind';
 import { duration, easing } from '../../motion';
 import { cn } from '../../utils';
 import { Button } from '../button';
+import { useIsInLockedGroup, useLocked } from '../locked/locked-context';
+import { LockedMark } from '../locked/locked-mark';
+import { LockedTrigger } from '../locked/locked-trigger';
 import { useTextFieldState } from '../text-field/text-field-context';
 import type { InputPasswordProps, InputProps, InputTextProps } from './input.types';
+import { useAutoFocus } from './use-auto-focus';
 import { useFieldText } from './use-field-text';
 
 const multilineVisibleLines = 4;
@@ -60,9 +65,11 @@ function NativeInput({
   disabled,
   invalid,
   keyboardType,
+  locked: _locked,
   multiline = false,
   maxFontSizeMultiplier,
   onChangeText,
+  onLayout,
   ref,
   returnKeyType,
   scrollEnabled,
@@ -74,6 +81,26 @@ function NativeInput({
   ...inputProps
 }: NativeInputProps) {
   const [text, changeText] = useFieldText(value, onChangeText);
+  const textField = useTextFieldState();
+  const inputRef = useRef<TextInputInstance>(null);
+  const handleInputRef = useCallback(
+    (node: TextInputInstance | null) => {
+      inputRef.current = node;
+
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
+  const autoFocusProps = useAutoFocus({
+    autoFocus,
+    disabled: disabled ?? textField?.disabled ?? false,
+    inputRef,
+    onLayout,
+  });
   const [selectionTint, selectionBackground] = useCSSVariable([
     '--color-muted-foreground',
     '--color-secondary',
@@ -103,12 +130,12 @@ function NativeInput({
 
   return (
     <HeroInput
-      ref={ref}
+      ref={handleInputRef}
       accessibilityLabel={accessibilityLabel}
       allowFontScaling={allowFontScaling}
       autoCapitalize={autoCapitalize}
       autoCorrect={autoCorrect}
-      autoFocus={autoFocus}
+      autoFocus={autoFocusProps.autoFocus}
       className={inputClassName}
       cursorColor={typeof selectionTint === 'string' ? selectionTint : undefined}
       selectionColor={typeof selectionColor === 'string' ? selectionColor : undefined}
@@ -120,6 +147,7 @@ function NativeInput({
       maxFontSizeMultiplier={maxFontSizeMultiplier}
       multiline={multiline}
       onChangeText={changeText}
+      onLayout={autoFocusProps.onLayout}
       returnKeyType={returnKeyType}
       scrollEnabled={scrollEnabled ?? (multiline ? true : undefined)}
       secureTextEntry={secureTextEntry}
@@ -170,6 +198,7 @@ function PasswordInput({
   blurOnVisibilityToggle = false,
   disabled,
   invalid,
+  locked: _locked,
   ref,
   style,
   testID,
@@ -268,7 +297,39 @@ function PasswordInput({
 }
 
 export function Input(props: InputProps) {
+  if (useLocked(props.locked)) return <LockedInput {...props} />;
   return props.type === 'password' ? <PasswordInput {...props} /> : <NativeInput {...props} />;
+}
+
+/**
+ * A value someone else owns: a borderless filled field that cannot take focus, with the owner's
+ * mark at its end. A password never shows its characters; the placeholder names what is withheld.
+ */
+function LockedInput(props: InputProps) {
+  const { accessibilityLabel, placeholder, testID, value } = props;
+  const multiline = props.type === 'password' ? false : props.multiline;
+  const shown = props.type === 'password' ? '' : value;
+  // Inside a locked group the group's header already names the owner.
+  const inGroup = useIsInLockedGroup();
+  return (
+    <LockedTrigger accessibilityLabel={accessibilityLabel} testID={testID}>
+      <View
+        className="min-h-10 flex-row items-center gap-2 rounded-lg bg-secondary px-3 py-2"
+        style={styles.root}
+      >
+        <Text
+          className={cn(
+            'min-w-0 flex-1 text-base',
+            shown ? 'text-foreground' : 'text-muted-foreground',
+          )}
+          numberOfLines={multiline ? undefined : 1}
+        >
+          {shown || placeholder}
+        </Text>
+        {inGroup ? null : <LockedMark />}
+      </View>
+    </LockedTrigger>
+  );
 }
 
 const styles = StyleSheet.create({

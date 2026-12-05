@@ -1,3 +1,4 @@
+import { ModelListSchema } from '@cherrystudio/provider-registry';
 import models from '@cherrystudio/provider-registry/data/models.json';
 import providerModels from '@cherrystudio/provider-registry/data/provider-models.json';
 
@@ -45,13 +46,15 @@ describe('remote catalog compatibility', () => {
     expect(
       isCatalogManifestCompatible({
         ...compatibleManifest,
-        minAppVersion: '2.1.5',
-        sourceAppVersion: '2.1.5',
+        minAppVersion: '2.1.12',
+        sourceAppVersion: '2.1.12',
       }),
     ).toBe(false);
-    expect(isCatalogManifestCompatible({ ...compatibleManifest, sourceAppVersion: '2.0.7' })).toBe(
-      false,
+    // v4 is published by Desktop 2.1.10 but requires the 2.1.11 reader semantics.
+    expect(isCatalogManifestCompatible({ ...compatibleManifest, sourceAppVersion: '2.1.10' })).toBe(
+      true,
     );
+    expect(isCatalogManifestCompatible(compatibleManifest, '2.1.10')).toBe(false);
   });
 
   it('rejects another schema lane and malformed semantic versions', () => {
@@ -64,12 +67,15 @@ describe('remote catalog compatibility', () => {
     expect(isCatalogManifestCompatible({ ...compatibleManifest, minAppVersion: 'next' })).toBe(
       false,
     );
+    expect(isCatalogManifestCompatible({ ...compatibleManifest, sourceAppVersion: 'next' })).toBe(
+      false,
+    );
     expect(isCatalogManifestCompatible({ ...compatibleManifest, schemaVersion: 0 })).toBe(false);
   });
 
-  it('admits v3 while keeping older cached schemas readable', () => {
-    expect(REGISTRY_SCHEMA_VERSION).toBe(3);
-    for (const schemaVersion of [1, 2, 3]) {
+  it('admits v4 while keeping older cached schemas readable', () => {
+    expect(REGISTRY_SCHEMA_VERSION).toBe(4);
+    for (const schemaVersion of [1, 2, 3, 4]) {
       expect(
         isCatalogManifestCompatible({
           ...compatibleManifest,
@@ -127,9 +133,9 @@ describe('MobileRegistryLoader', () => {
     expect(loader.findModel('tiered')).toBeNull();
   });
 
-  it('reads GPT-6.1 Sol from v3 despite unknown vocabulary and incompatible sibling entries', () => {
+  it('keeps supported models and endpoint contracts while rejecting invalid siblings', () => {
     const loader = new MobileRegistryLoader();
-    const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
     loader.installRemoteSnapshot(
       loader.parseRemoteSnapshot({
         models: {
@@ -149,8 +155,8 @@ describe('MobileRegistryLoader', () => {
             },
             { id: 'incompatible' },
             {
-              id: 'unsupported-dialect',
-              name: 'Unsupported',
+              id: 'claude-sonnet-5-5',
+              name: 'Claude Sonnet 5.5',
               reasoning: { wireDialect: 'adaptive-between-tools' },
             },
           ],
@@ -164,12 +170,21 @@ describe('MobileRegistryLoader', () => {
               capabilities: { add: ['future-capability', 'function-call'] },
             },
             { providerId: 'broken' },
+            {
+              providerId: 'anthropic',
+              modelId: 'claude-sonnet-5-5',
+              reasoningContracts: {
+                'anthropic-messages': { support: { wireDialect: 'adaptive-between-tools' } },
+              },
+            },
           ],
         },
       }),
     );
     expect(loader.findModel('incompatible')).toBeNull();
-    expect(loader.findModel('unsupported-dialect')).toBeNull();
+    expect(loader.findModel('claude-sonnet-5-5')?.reasoning?.wireDialect).toBe(
+      'adaptive-between-tools',
+    );
     expect(loader.findModel('gpt-6.1-sol')).toMatchObject({
       capabilities: ['reasoning'],
       reasoning: {
@@ -177,7 +192,10 @@ describe('MobileRegistryLoader', () => {
         supportedEfforts: efforts,
       },
     });
-    expect(loader.loadProviderModels()).toHaveLength(1);
+    expect(loader.loadProviderModels()).toHaveLength(2);
+    expect(loader.findOverride('anthropic', 'claude-sonnet-5-5')?.reasoningContracts).toEqual({
+      'anthropic-messages': { support: { wireDialect: 'adaptive-between-tools' } },
+    });
     expect(loader.findOverride('custom', 'gpt-6.1-sol')?.capabilities?.add).toEqual([
       'function-call',
     ]);
@@ -223,6 +241,50 @@ describe('MobileRegistryLoader', () => {
     expect(loader.findModel('gpt-4o')?.id).toBe('gpt-4o');
     expect(loader.loadProviderModels().length).toBeGreaterThan(0);
     expect(loader.getProviderModelsVersion()).toMatch(/^[a-f0-9]{16}$/);
+  });
+
+  it('admits GIF generation with SDK defaults while retaining static-image editing', () => {
+    const loader = downloadedLoader();
+    for (const modelId of ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']) {
+      const support = loader.findModel(modelId)?.imageGeneration;
+      expect(support?.modes.generate?.supports).toMatchObject({
+        outputFormat: { type: 'enum', options: expect.arrayContaining(['gif']), default: 'gif' },
+        complexity: { type: 'enum', options: ['low', 'medium', 'high'] },
+      });
+      for (const mode of ['generate', 'edit'] as const) {
+        expect(support?.modes[mode]?.supports.frameCount).toBeUndefined();
+        expect(support?.modes[mode]?.supports.frameDurationMs).toBeUndefined();
+      }
+      expect(support?.modes.edit?.supports.outputFormat).toMatchObject({
+        type: 'enum',
+        options: ['png', 'jpeg', 'webp'],
+      });
+    }
+  });
+
+  it('applies generation-only GIF admission to provider-model overrides too', () => {
+    const loader = new MobileRegistryLoader();
+    const imageGeneration = ModelListSchema.parse(models).models.find(
+      (model) => model.id === 'gpt-image-2-6-flare',
+    )?.imageGeneration;
+    loader.installRemoteSnapshot(
+      loader.parseRemoteSnapshot({
+        models: { version: 'v4', models: [] },
+        providerModels: {
+          version: 'v4',
+          overrides: [{ providerId: 'openai', modelId: 'gpt-image-2-6-flare', imageGeneration }],
+        },
+      }),
+    );
+    const support = loader.findOverride('openai', 'gpt-image-2.6-flare')?.imageGeneration;
+    expect(support?.modes.generate?.supports.outputFormat).toMatchObject({
+      options: expect.arrayContaining(['gif']),
+      default: 'gif',
+    });
+    expect(support?.modes.generate?.supports.frameCount).toBeUndefined();
+    expect(support?.modes.edit?.supports.outputFormat).toMatchObject({
+      options: ['png', 'jpeg', 'webp'],
+    });
   });
 
   it('resolves exact apiModelId before normalized fallback collisions', () => {
@@ -337,6 +399,7 @@ describe('MobileRegistryLoader', () => {
       'ollama',
       'ovms',
       'new-api',
+      'rapid-mlx',
       'litellm',
       'omlx',
       'comfyui',
@@ -388,5 +451,31 @@ describe('MobileRegistryLoader', () => {
       providerId: 'openrouter',
     });
     expect(loader.getProviderModelsVersion()).toBe('remote-provider-models');
+  });
+
+  it('hydrates valid pre-parsed snapshots in O(1) and rejects mismatched or malformed ones', () => {
+    const loader = new MobileRegistryLoader();
+    const parsed = loader.parseRemoteSnapshot({ models, providerModels });
+    const versions = {
+      modelsVersion: parsed.models.version,
+      providerModelsVersion: parsed.providerModels.version,
+    };
+
+    expect(loader.hydrateCachedSnapshot(parsed, versions)).toBe(parsed);
+    expect(
+      loader.hydrateCachedSnapshot(parsed, { ...versions, modelsVersion: 'stale-version' }),
+    ).toBeNull();
+    expect(
+      loader.hydrateCachedSnapshot({ models: { version: 'x', models: [{}] } }, versions),
+    ).toBeNull();
+    expect(
+      loader.hydrateCachedSnapshot(
+        {
+          models: { version: versions.modelsVersion, models: [{ notId: 1 }] },
+          providerModels: { version: versions.providerModelsVersion, overrides: [] },
+        },
+        versions,
+      ),
+    ).toBeNull();
   });
 });

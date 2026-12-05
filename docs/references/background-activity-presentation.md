@@ -1,10 +1,11 @@
 # Background Activity Presentation
 
-The shared activity manager owns task surfaces and their retirement. Execution demand stays with
-`KeepAliveCoordinator`; presentation preferences, notification permission, and app visibility never
-release an unfinished conversation's execution lease. “Conversation” here means an admitted round,
-including preparation, tool use, awaiting user input/approval, persistence, and final delivery.
-Stored history and an idle chat page do not keep execution alive.
+The shared activity manager owns task surfaces and their retirement. Local execution owns one
+stable `KeepAliveCoordinator` lease from user submission through persistence and final delivery;
+presentation never acquires or transfers it. Presentation preferences, notification permission,
+and app visibility do not determine execution lifetime. Waiting for input preserves the conversation
+and its execution lease until completion, cancellation, or platform revocation. Stored history and
+an idle chat page do not begin a new protection period.
 
 ## One Destination, One Surface
 
@@ -23,22 +24,46 @@ an ongoing task does not dismiss its execution notification or cancel its work.
 | `requiresPredecessorRetirement` | `true`: await deletion of the ended native identity before a new card | Not required: numeric identity is reused |
 | `shouldHoldLeaseUntilDelivery` | `true` | `true` |
 
-A Live Activity is created when foreground preparation starts and retained across app visibility
+A Cherry Live Activity can be created during foreground preparation and retained across app visibility
 changes. If work is first observed while hidden, its card waits for foreground admission. The
 manager checks native identity before updates and retirement: a card removed by the person or the
 system stays dismissed for that round. Removal does not cancel execution. ActivityKit remains a
 presentation mechanism, not an execution guarantee.
 
-The iOS **Live Activities** preference controls chat and painting cards only. Turning it off
-retires presentation without releasing execution. The persisted `chat.background_reply.enabled`
-key is retained for compatibility. Android's mandatory service notification remains independent of
-that preference. Completion preferences control completion alerts; they do not turn protection off.
+On iOS, **Settings → Notifications → Cherry progress cards** controls Cherry's fallback Live
+Activities on the Dynamic Island and Lock Screen. A new system long-task request reserves the
+matching task destination before presentation starts. While admission is pending, Cherry waits.
+On admission, iOS supplies progress and cancellation and Cherry retires its fallback cards across
+tasks. While a request is pending, only its destination is reserved. After the final system card
+retires, eligible tasks can show their current content on the next foreground opportunity if the
+preference is on. With only Cherry fallback activities, iOS chooses which one occupies the Dynamic
+Island. Turning the preference off retires Cherry cards while
+iOS continues managing admitted tasks. The persisted key remains `chat.background_reply.enabled`.
+Completion alerts have their own preference. Android retains its foreground-service notification.
 
 ## Execution And Attention
 
-Preparation hands its lease to the round before releasing it. Awaiting a question or approval keeps
-that lease. Terminal content appears immediately, while bounded final metadata work and notification
-delivery retain protection. The lease releases after delivery settles, including delivery failure.
+`DurableAgentHost` acquires a Session's lease before preparing a user-started turn. Administrative
+commands such as forking, editing a saved reply, and steering existing work use admission locking
+without requesting a new system task. Manual context compaction holds a Session execution lease
+through compaction and checkpoint persistence, and skips background reply preparation. A turn's
+lease covers all of its parallel answers and survives asynchronous presentation admission. Real
+execution tracks whether all answers have settled. Model/tool work, approvals, and questions all
+retain the same lease.
+Answering continues under that lease without consulting a streamed message's waiting label.
+Terminal content appears immediately; persistence and awaitable final delivery settle before the
+execution owner releases its lease. If settlement and its retry fail, the result remains in Pi for
+reconciliation, while the Host clears that turn's preparation and retires its surface or hands it to
+a still-running sibling. If an in-flight settlement persists during suspension, the Host awaits
+terminal delivery for the background reply still owned by that turn before closing the runtime.
+The lease releases when the Session has no remaining work. Delayed presentation checks the current
+lane and turn after asynchronous reads and can start a card only for an active turn in the current
+runtime generation.
+
+Both platforms retain shared execution protection while any consumer holds a lease, including
+while awaiting input. There is no inactivity countdown. The last release stops protection
+immediately. Long model/tool requests do not lose protection because output or screen interaction
+stops. Platform limits and revocation still apply.
 
 Android uses persistent numeric notification IDs shared between its existing foreground service
 and the SystemIntegration notification bridge. One conversation anchors the service notification;
@@ -52,14 +77,19 @@ ongoing state before detachment. This prevents streaming text from repeatedly de
 the same island.
 
 iOS completion delivery checks permission and current generation, retires its settled Live Activity,
-then posts a deterministic completion notice for that destination. This replacement retains a short
-delivery lease. A superseded round cannot retire or post over its successor.
+then posts a deterministic completion notice for that destination. Local execution awaits this
+replacement. At delivery time, a system task or a remaining Cherry progress activity makes
+completion and decision notices passive. They remain in Notification Center with their actions,
+keeping the Dynamic Island as the only Cherry surface over the Home Screen or another app.
+When the area is free, an eligible notification can show its usual banner.
+Remote sessions retain their existing delivery lease. A superseded round cannot retire
+or post over its successor.
 
 Local and observed desktop sessions distinguish waiting for approval from waiting for an answer.
 The compact Live Activity replaces its timer with the translated waiting label and attention icon.
 Each request carries its approval, tool-call, or remote interaction identity: title/preview updates
 stay silent, while consecutive requests each receive an alert even without an intermediate running
-phase. Both waiting states retain execution demand.
+phase. Both waiting states retain their pending decisions and execution leases.
 
 On iOS, pending decisions also raise a local notification independently of the Live Activities and
 completion-notification preferences. Notification permission is requested once after a user starts a
@@ -121,7 +151,7 @@ turn-completion alerts from permission and question notifications.
 These are locally delivered alerts while the Mobile process can receive events. APNs/FCM device
 registration and a desktop/server push sender are not implemented; after iOS suspends Mobile,
 remote events cannot refresh its card or trigger an alert until execution resumes. A Live Activity
-does not extend the finite UIKit execution window. Reliable suspended-app delivery requires that
+does not itself grant execution time. Reliable suspended-app delivery requires that
 separate end-to-end push transport.
 
 ## Settled Surfaces
@@ -173,18 +203,42 @@ the card. This does not change stored task content.
 
 The frontend consumes the coordinator's public execution status rather than inferring protection
 from a visible card. Android reports active only after native foreground-service proof. Denied
-admission is limited; revocation is interrupted. iOS uses a finite UIKit background task and reports limited even after admission.
-The last lease release ends the assertion. Expiration ends it natively, then notifies held
-consumers to interrupt their work; no new assertion is requested in the same background stay.
-Returning to foreground permits a new window for remaining or newly started work. Late expiration
-callbacks cannot interrupt a replacement window. Suspension may delay JavaScript cleanup; cold
-startup still reconciles unfinished work. This does not promise a fixed duration or automatic replay.
+admission is limited; revocation is interrupted. iOS always reports limited: the system can revoke
+execution even when native admission succeeds. It retains finite UIKit time for admission and fallback.
+The existing first-use background guidance offers a short audio disclosure and Enable action.
+Only explicit confirmation stores `app.background_audio.consent: true`; showing or cancelling it
+leaves audio unauthorized. Prior guidance exposure is not consent, and restoring a backup keeps the
+target device's decision. No settings row or switch is added.
+
+On iOS 26 and later, **Settings → Notifications → Continue tasks in the background** controls
+system-managed processing for explicitly started local conversations and immediate painting jobs.
+The device-local preference `app.ios_continued_processing.enabled` defaults to on and stays on the
+target device when restoring a backup. Once Cherry saves the disabled setting, it cancels pending
+system requests and ends active system tasks. Unfinished work can use any remaining finite UIKit
+time or consented audio. Turning it back on applies to new foreground submissions.
+
+When enabled, these submissions request `BGContinuedProcessingTask` with progress milestones.
+The native launch callback confirms admission. Native expiry does not distinguish system
+revocation from system-UI cancellation. The
+Agent Host suspends without aborting unfinished turns and resumes them on foreground return;
+explicit in-app stop remains terminal. Jobs retain their interruption policy. Questions and
+approvals retain the conversation lease until settlement. Restored or automatically retried work
+uses the existing finite UIKit allowance and consented audio fallback. The Cherry progress cards
+preference independently governs fallback presentation.
+
+Real speech/capture takes priority over the loop; capture still stops on background entry. Finite
+expiry alone does not interrupt work while audio protects it. Audio failure uses the remaining
+finite allowance; when neither mechanism protects background work, each held consumer is interrupted
+once and audio cannot restart that work in the same background stay. The last consumer's release
+immediately stops finite/audio protection.
+Foreground return allows a fresh finite window only while execution demand remains. Late native
+events cannot affect replacement owners. Suspension may delay JavaScript cleanup; cold startup reconciles
+unfinished work. This does not promise a fixed duration or automatic replay.
 System low-power, battery-optimization, Live Activity, and notification settings are separate facts.
 Manufacturer-specific autostart/background restrictions require manual confirmation.
 
-iOS 26 continued-processing tasks are not integrated in this change. Their progress, expiration,
-and system-owned presentation require native feasibility acceptance before extending the finite
-UIKit window. Neither current platform mechanism promises survival of force-stop or process death.
+Continued processing displays system-owned progress and cancellation controls, independent of the
+app's optional task cards. No mechanism promises survival of force-stop or process death.
 
 ## Acceptance
 
@@ -195,6 +249,13 @@ denial; disabled presentation; user-dismissed cards; process restart; power rest
 multilingual payloads. Native acceptance must also confirm retirement of an ended Live Activity before its replacement,
 including completion-notice handoff. Native delivery and OS behavior require a rebuilt client; lint
 and source guards are insufficient.
+
+On an iPhone 17 Pro simulator running iOS 26.5, one chat completed over Settings while a second
+chat and a painting continued. The left capture shows the previous completion banner below the
+island. The right capture shows the same event after passive delivery. The simulator exercised
+Cherry fallback activities; system long-task admission requires a physical device.
+
+![Settings during a chat completion, before and after keeping the Dynamic Island as the only top surface](../../.github/images/background-activity/ios-completion-dynamic-island.png)
 
 The following examples show an Android connection notice and a notice list (expanded from
 Android's own app bundle) from an Android 16 emulator, and an iOS single-question Live Activity on

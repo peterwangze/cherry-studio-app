@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { MessageDetailText } from '@/frontend/components/MessageDetail';
+import { useQuery } from '@/frontend/data';
 import type { AiFailureReason } from '@/shared/contracts/aiFailure';
 
 import { readAiFailureDetail, type AiFailureData } from './aiFailureDetail';
@@ -33,6 +34,14 @@ const AI_FAILURE_TITLE_KEYS = {
   unknown: 'chat.errorPart.reason.unknown',
 } as const satisfies Record<AiFailureReason, string>;
 
+const AI_FAILURE_MESSAGE_KEYS: Readonly<Partial<Record<AiFailureReason, string>>> = {
+  auth: 'chat.errorPart.message.auth',
+  context_length: 'chat.errorPart.message.contextLength',
+  model_not_found: 'chat.errorPart.message.modelNotFound',
+  payload_too_large: 'chat.errorPart.message.payloadTooLarge',
+  quota: 'chat.errorPart.message.quota',
+};
+
 function isAiFailureReason(value: unknown): value is AiFailureReason {
   return (
     typeof value === 'string' && Object.prototype.hasOwnProperty.call(AI_FAILURE_TITLE_KEYS, value)
@@ -55,23 +64,82 @@ export function AiFailureMessage({
   title?: string;
   message?: string;
   detailTestID?: string;
-  onReport?: () => void;
+  onReport?: (destination?: 'feedback' | 'diagnosis') => void;
 }) {
   const { t } = useTranslation();
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const { reasonCode, retryable } = data;
 
-  const titleKey = aiFailureReasonTitleKey(reasonCode);
+  const source = data.source;
+  const code =
+    source && typeof source === 'object' && 'code' in source && typeof source.code === 'string'
+      ? source.code.toLowerCase()
+      : data.code?.toLowerCase();
+  const context = data.context;
+  const providerId =
+    context && typeof context === 'object' && 'providerId' in context
+      ? context.providerId
+      : undefined;
+  const { data: providers } = useQuery('/providers', {
+    enabled: reasonCode === 'quota' && typeof providerId === 'string',
+  });
+  const providerName =
+    reasonCode === 'quota' && typeof providerId === 'string'
+      ? providers?.find((provider) => provider.id === providerId)?.name
+      : undefined;
+  const rejectedRequest =
+    reasonCode === 'unknown' &&
+    source &&
+    typeof source === 'object' &&
+    'layer' in source &&
+    source.layer === 'provider' &&
+    (code === 'upstream_bad_request' ||
+      (context &&
+        typeof context === 'object' &&
+        'statusCode' in context &&
+        context.statusCode === 400));
+  const streamDisconnected =
+    code === 'stream_disconnected' &&
+    (reasonCode === 'network' || reasonCode === 'stream_interrupted');
+  const streamingRequired = code === 'non_streaming_mode_unsupported';
+  const titleKey = streamingRequired
+    ? 'chat.errorPart.reason.streamingRequired'
+    : rejectedRequest
+      ? 'chat.errorPart.reason.requestRejected'
+      : streamDisconnected
+        ? AI_FAILURE_TITLE_KEYS.stream_interrupted
+        : aiFailureReasonTitleKey(reasonCode);
   const title = titleKey ? t(titleKey) : (fallbackTitle ?? t('chat.errorPart.title'));
-  const message =
-    fallbackMessage ??
-    t(
-      reasonCode === 'auth'
-        ? 'chat.errorPart.message.auth'
-        : retryable === true
-          ? 'chat.errorPart.retryable'
-          : 'chat.errorPart.message',
-    );
+  const cloudMessage =
+    code === 'account_disabled' || code === 'cloud_account_disabled'
+      ? 'cloud.accountDisabled'
+      : code === 'entitlement_inactive' || code === 'cloud_subscription_required'
+        ? 'cloud.planRequired'
+        : code === 'cloud_activation_required'
+          ? 'cloud.activationRequired'
+          : undefined;
+  const message = streamingRequired
+    ? t('chat.errorPart.message.streamingRequired')
+    : cloudMessage
+      ? t(cloudMessage)
+      : (fallbackMessage ??
+        t(
+          code === 'amd_activation_required' || code === 'cloud_amd_activation_required'
+            ? 'cloud.amd.activationRequired'
+            : code === 'amd_credential_invalid'
+              ? 'cloud.amd.checkStatus'
+              : rejectedRequest
+                ? 'chat.errorPart.message.requestRejected'
+                : streamDisconnected
+                  ? 'chat.errorPart.message.streamInterrupted'
+                  : providerName
+                    ? 'chat.errorPart.message.providerQuota'
+                    : ((isAiFailureReason(reasonCode)
+                        ? AI_FAILURE_MESSAGE_KEYS[reasonCode]
+                        : undefined) ??
+                      (retryable === true ? 'chat.errorPart.retryable' : 'chat.errorPart.message')),
+          { provider: providerName },
+        ));
 
   return (
     <>
@@ -95,7 +163,7 @@ export function AiFailureMessage({
 
 /**
  * Diagnostic detail the user explicitly asked for: the persisted `message`
- * and failure snapshot are shown verbatim here, never inline in the card.
+ * and failure snapshot are shown directly in readable sections.
  */
 export function AiFailureDetailSheet({
   data,
@@ -107,7 +175,7 @@ export function AiFailureDetailSheet({
   data: AiFailureData;
   onClose: () => void;
   /** Opening feedback dismisses this sheet through the shared overlay navigation. */
-  onReport?: () => void;
+  onReport?: (destination?: 'feedback' | 'diagnosis') => void;
 }) {
   const { t } = useTranslation();
   const detail = readAiFailureDetail(data);
@@ -117,8 +185,15 @@ export function AiFailureDetailSheet({
     <MessagePart.Detail
       headerAction={
         onReport ? (
-          <Button onPress={onReport} size="sm" testID={`${testID}-report`} variant="ghost">
+          <Button onPress={() => onReport()} size="sm" testID={`${testID}-report`} variant="ghost">
             <Button.Label>{t('settings.about.feedback.reportProblem')}</Button.Label>
+          </Button>
+        ) : undefined
+      }
+      footer={
+        onReport ? (
+          <Button onPress={() => onReport('diagnosis')} testID={`${testID}-diagnose`}>
+            <Button.Label>{t('diagnosis.checkProblem')}</Button.Label>
           </Button>
         ) : undefined
       }

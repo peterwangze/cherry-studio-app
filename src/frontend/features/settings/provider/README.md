@@ -29,6 +29,22 @@ This page branch owns the `/settings/provider` list and its child pages.
 - `components/ProviderConfiguration/` owns the configuration body shared by provider details,
   setup, creation and onboarding.
 
+In an enterprise profile the organization configures every provider and model. The list keeps its
+rows and locked switches inside one locked group, without creation or import. `detail/` renders
+`ManagedProviderDetail`: the same configuration and models tabs, with the keys (withheld) and
+addresses in a locked group, the connection check still available, and the model list in a locked
+group without sync, add or endpoint actions. A model opens the same details page with its settings
+locked and without its delete action.
+
+Community profiles install CherryAI enabled by default. Its list switch moves it between the
+enabled and disabled groups. The choice persists across account and catalog refreshes.
+Opening it opens the CherryAI model page directly, showing the signed guest or account catalog
+with the standard free and vision badges. Tapping a login-required row while signed out pushes
+the app login route; success returns to the CherryAI model page and resumes that row, while cancel
+returns without resuming. An AMD model that needs activation has a lock and opens the confirmation
+dialog when pressed. Available AMD model rows link to their web account and usage actions.
+The app refreshes the catalog and status on browser return.
+
 ## Provider List Motion
 
 The list keeps provider IDs independent of the enabled/disabled group. Headers and provider rows
@@ -47,6 +63,10 @@ the new provider's state without replaying an entrance. System Reduce Motion ski
 movement and label crossfade, leaving the final switch, text, and group state intact. Colors use
 the shared theme tokens in both light and dark themes.
 
+The list supports within-group long-press reordering (`Sortable`) for enabled and disabled
+providers while keeping CherryAI pinned first and disabling moves during active search. Reordered
+providers drive `ModelPicker` section order immediately with optimistic rollback on error.
+
 ## Provider Catalog
 
 `catalog/ProviderCatalogScreen` owns the bundled provider catalog. A fixed custom-provider row is the first
@@ -55,14 +75,19 @@ item in the recommended section; preset rows keep their explicit Add action. Bot
 catalog carries a validated `returnTo` href through creation and model selection; finishing setup
 returns to the requesting surface, or to the provider list when settings opened the flow.
 
+`catalog` also exports `ProviderCatalogContent` so an onboarding route can supply its own page
+frame while retaining this exact search, grouped list, import and selection flow. Onboarding's
+connection route mounts the original `ProviderConfiguration` through the `new` public entry.
+First-use selection starts at the recommended catalog entries, without a separate saved-services section.
+
 ## Desktop Provider Synchronization
 
 The provider list's overflow menu owns the collection-level entry for synchronizing from a paired
 PC. Device details open the same sync page with a connection ID, skipping
-source selection. Dedicated onboarding routes also reuse this page with a route-owned
-`setupIntent="chat"`; successful import then opens onboarding's chat-model selection without marking
-setup complete. Entering synchronization and completing import use `replace`; settings import
-finishes at the provider list without preserving the import page in back history.
+source selection. Settings and the dedicated onboarding screen share `useDesktopProviderSync`
+for preview, selection and import. Settings import finishes at the provider list; onboarding import
+continues to model selection. Each entry owns its presentation and destination, using `replace`
+so the completed import page does not remain in back history.
 
 Device discovery, pairing, repair, and removal stay in `DeviceConnectionsScreen`; this module
 only selects a paired source, fetches the providers enabled on that PC, lets the user choose which
@@ -83,7 +108,8 @@ Runtime admits compatible endpoints; native Ollama endpoints remain unsupported.
 reachability. Optional API-key authentication is persisted through `authConfig.required`, so
 keyless gateways can serve conversations and run connection checks without adding a dummy key.
 Before returning a preview with selectable providers, the workflow prepares the shared model
-catalog so its first download cannot become a new dependency failure only after confirmation.
+catalog from a compatible saved snapshot or a shared download before confirmation. A failed first
+download leaves the workflow retryable.
 
 ## Provider Configuration
 
@@ -100,11 +126,12 @@ written once on Save, and Delete removes it. Empty, duplicate or multi-key input
 the sheet and blocks saving it. Short keys are fully masked; longer keys expose only their last
 four characters.
 
-Multiple keys expose an ordering sheet with CherryUI `ReorderList`. Moves save immediately (or
-update the creation draft), preserve each entry's identity and metadata, and roll back on failure.
+Multiple keys support long-press `Sortable` drag within the card and a contextual `Move to top`
+action without a separate ordering sheet. Moves save immediately (or update the creation draft),
+preserve each entry's identity and metadata, and roll back on failure.
 Moves made while a write is in flight show at once and queue only the latest list for the next write.
-Labels and masked suffixes appear in management, ordering and connection-test selection; unnamed
-keys use a stable fallback rather than a position-based name.
+Labels and masked suffixes appear in management and connection-test selection; unnamed keys use a
+stable fallback rather than a position-based name.
 
 ## Connectivity And Models
 
@@ -121,8 +148,10 @@ tasks that must complete activation. Saving models and enabling a provider have 
 so an activation failure can be retried without adding the same models again.
 
 The model tab has separate synchronization and manual-add icon actions. It lists all installed
-provider models for management, labels unavailable models, and supports detail, edit, contextual
-menus, and scoped multi-selection. The detail page's `model/` branch owns model inspection and its
+provider models for management, labels unavailable models, supports detail, edit, scoped
+multi-selection, and within-group long-press `Sortable` reordering (`Move to top` or direct drag),
+and preserves user-defined model order across model-list refreshes while appending newly discovered
+models. The detail page's `model/` branch owns model inspection and its
 `edit/` child. Model grouping, deletion protection, selection, and synchronization remain under
 `models/`.
 
@@ -163,3 +192,17 @@ Each adapter declares the desktop app's registered client ID and redirect URL. C
 `cherrystudio://oauth/callback` with desktop; a custom-scheme callback only reaches the app on the
 device that opened the browser. Only production builds register the `cherrystudio` scheme, so
 development and preview builds cannot complete provider sign-in.
+
+## Regional Discovery
+
+The shared network region (`CN` or `GLOBAL`) selects the new-provider catalog and recommendations
+from the bundled registry's upstream edition labels. Successful detections are cached for ten
+minutes. All distributions, including domestic-store builds, use this policy: an overseas VPN exit
+allows international discovery once detected. Discovery and first-install recommendations share
+`getProviderCatalogEdition`; when detection is unavailable, they use the device region from
+`getLocales()[0]?.regionCode` instead. CN selects domestic entries and other regions select global
+entries; only a missing device region retains the domestic default. The detection result remains
+unknown. Mobile capability exclusions and the recommended-provider subset remain locally owned;
+model metadata is shared across editions. Saved providers keep their settings, visibility and
+runtime availability across region changes. Chat setup also lists saved presets absent from the
+current regional catalog beside custom connections, so travelling does not remove their setup path.

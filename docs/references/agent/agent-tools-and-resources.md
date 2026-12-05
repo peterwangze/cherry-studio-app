@@ -3,7 +3,7 @@
 > Status: as-built. Mobile Agent execution is device-local only.
 
 The system catalog ships device calendar and reminders, iOS HealthKit reads, location, web search and fetch, image
-generation, Agent management, `ask_user_question`, `write_file`, `edit_file`, `read_file`,
+generation, `download_file`, plain HTTP requests, Agent management, `ask_user_question`, `write_file`, `edit_file`, `read_file`,
 `create_document`, `create_workbook`, `create_presentation`, and
 the JavaScript capability `run_js`, all using the settled `ToolRef` and `{ value, artifacts }`
 contracts. For each turn the
@@ -196,8 +196,9 @@ live listing fails closed.
 The snapshot contains the real executable callbacks. Pi cannot execute arbitrary application
 functions: every target must still exist in the current authorized catalog.
 
-MCP capabilities and built-in tools marked `deferred` (Skill creation/installation/adaptation,
-library management, Office operations, Health, Reminders, Calendar, Location, image generation and Agent management) register as upstream `deferred`
+MCP capabilities and built-in tools marked `deferred` (managed-file read/write/edit, file-library and
+workspace tools, Skill creation/installation/adaptation, Office operations, Health, Reminders,
+Calendar, Location, SSH, image generation and Agent management) register as upstream `deferred`
 tools. The system prompt's Tools On Demand section names each deferred built-in tool of the turn,
 because the model searches only for names it knows exist. Upstream `tool_search`
 ranks names, descriptions and parameter metadata with BM25, then loads matching real tools for the next model
@@ -227,8 +228,10 @@ The initial prompt retains plugin capability overviews, critical constraints, an
 rules. Complete plugin guides enter trusted system context through read-only `load_workflow`, and a
 connection's tools are refused before approval until its guide is present. Loading ends its tool
 round; dependent actions are planned only after the next request supplies the complete instructions.
-Loaded guides remain for later turns of the Session. Skill readers remain directly exposed and
-their full routing descriptions retain the existing catalog budget.
+Loaded guides remain for later turns of the Session. Questions and Skill readers remain directly
+exposed so clarification and workflow loading do not require a discovery round. Their concise
+descriptions preserve invocation and pagination rules; full Skill routing metadata retains the
+existing catalog budget.
 
 Before every continuation of the model loop, Pi recalculates the complete live context including
 the assistant tool request and every tool result. If the next request cannot retain the output and
@@ -270,16 +273,25 @@ not produce partial documents. See [Voice Input And Speech](../voice.md#audio-fi
 The `fileLibrary` capability adds library search/read and management tools, enabled by default
 through the Agent's deny-list model. They follow the shared approval rule: reads
 (`library_search_files`, `library_read_file`, `library_list_folders`, `library_list_trash`) are
-`auto`, while move, rename, trash, and restore are `ask`. Each tool is auto-approval eligible, so the
+`auto`, while folder creation, move, rename, trash, and restore are `ask`. Each tool is auto-approval eligible, so the
 Agent's approval mode decides whether a mutation waits for the user. A successful library read
 permits editing that source into a workspace copy during this turn and leaves the source unchanged.
 It does not grant `read_file` future outside-library access.
 
-The six management tools are deferred; `library_search_files` names them for `tool_search`.
+Library search/read and the seven management tools are deferred, alongside managed-file and workspace
+tools. The initial Tools On Demand section names them for `tool_search`; a loaded
+`library_search_files` also names the management tools.
+Both file readers carry their own complete parser, pagination and image-delivery instructions,
+composed from the same definition; `library_read_file` does not require loading `read_file` first.
 `library_list_folders` searches active folder names or lists direct children, returning stable ids
 and parent ids with bounded pagination. `library_search_files` returns both the logical `fileId`
 and its `folderId`, alongside the current version's `fileEntryId`. Names may be ambiguous: move,
 rename, and trash tools accept exact logical file or folder ids, never arbitrary paths or version ids.
+`library_create_folder` creates one folder without requiring a Session workspace. It accepts a
+safe name and an exact parent id, or `null` (also the default) for the library root. The existing
+transaction validates the live parent, rejects duplicate names, observes cancellation and
+notifies folder subscribers. The result returns the saved id, parent id and name. It does not
+associate the folder with the conversation; workspace association remains a separate user action.
 `library_move_item` moves a file with its versions or a folder subtree, and `library_rename_item`
 changes only its display name. The existing library service owns cycle prevention, active
 destinations, collision rules, transactions, and cache invalidation. Move results report any
@@ -359,8 +371,8 @@ and when it rewrites this turn's draft it returns no artifact because the draft'
 exists. `read_file` returns a line or code-point window under `value` and never an artifact. `generate_image` returns `{ id, name }` refs under `value` and
 each imported image under `artifacts`; each image is named after its prompt (`readableFilename`),
 never after an id. Pi projects those artifacts as `purpose: 'artifact'` file parts, and the Host
-persists both the result envelope and the file parts. Device and web capabilities return portable
-JSON with no artifacts.
+persists both the result envelope and the file parts. `download_file` follows the same projection
+with an imported file. Device capabilities, `web_search` and `web_fetch` return portable JSON.
 
 If a capability delegates work to `JobRuntime`, its Runtime tool still waits for a terminal result
 or cancellation during Version 1. A route unmount does not cancel it, but process death interrupts
@@ -618,6 +630,31 @@ must describe the supported health categories and selected AI service.
   the chat model does not accept images, the omission note that replaces an attachment still names
   its `fileEntryId`, so the Agent can edit an uploaded image it cannot see.
 
+### File Download
+
+`download_file` takes a direct HTTP(S) file URL, an optional display name, and an optional
+`save_to_library` flag (default `false`). It is a deferred tool for tool-capable models with
+`auto` approval. Page-reading tools can supply file links when the selected provider exposes them.
+
+The device retrieves one file by GET, with a 30-second deadline, up to five redirects checked
+against the URL policy, and an 8 MiB response cap. The shared HTTP client omits cookies and the
+tool accepts no authentication headers. It admits PDF, JPEG, PNG, GIF, WebP and AVIF using the
+response's file signature. Image imports also check that the platform can decode the image. For
+Word (DOCX) and Excel (XLSX), it checks the ZIP directory, an explicit Office package content
+type and the presence of the corresponding main document or workbook part.
+For SVG up to 512 KiB, it checks a static SVG element and attribute subset with no scripts,
+external resources or stylesheet instructions before passing the original vector bytes to preview.
+
+By default (`save_to_library` omitted or `false`), the downloaded bytes are stored as a
+conversation-only managed entry (`library_file_id = null`): the file displays in the conversation
+and works with `read_file`, while remaining excluded from the file library and trash. Setting
+`save_to_library` to `true` (when the user explicitly asks to download or save the file) stores the
+entry in the captured workspace or file library root. From the file viewer, a user can promote any
+conversation-only entry into the file library using Save to file library. The tool returns
+`fileEntryId`, `filename`, `mediaType`, `size`, `savedToLibrary` and a managed artifact. The
+conversation displays images inline and exposes documents as file attachments. AVIF and SVG are
+available for user preview; model image reads still use the shared model format policy.
+
 ### Office Files
 
 `create_document`, `create_workbook`, and `create_presentation` create new DOCX, XLSX and PPTX entries
@@ -784,7 +821,9 @@ successive `text` windows until `nextOffset` is null recovers the complete origi
 through a single very long string or non-BMP characters. Fragments are not complete JSON objects.
 Parser/version, original warnings, and asset descriptors accompany each window. Document assets remain `reference-only`; an explicit read of an authorized managed image is a
 separate operation.
-Mixed line/offset parameters fail explicitly. The original community `fallback` result remains an
+For text, PDF, AnyDoc, and OCR reads, mixed line/offset parameters are rejected before content is
+read, after schema validation, reference authorization, and source resolution succeed.
+The original community `fallback` result remains an
 error result rather than being replaced by built-in text.
 
 The tool keeps the last document it parsed in the turn, so paging a document parses it once rather
@@ -851,11 +890,14 @@ A client without the native module, or whose native module predates the interact
 no JavaScript capability. Stored `run_js` results from earlier releases remain readable.
 
 `read_file` can explicitly read PNG, JPEG, WebP and GIF within its conversation or workspace access scope.
-It reuses native image normalization and the existing attachment byte limit. Vision-capable model
-calls receive bounded pixels; scripts receive metadata. Visible Cherry transcript parts and tool
-details omit pixels, but a valid context checkpoint within the 256 KiB limit can retain them.
-When rebuilding from transcript alone, read the image again if its pixels are needed. Arbitrary
-paths and directory enumeration remain unavailable.
+It reuses native image normalization and the existing attachment byte limit. After schema validation,
+reference authorization, source resolution, and the attachment byte-limit check succeed, direct-pixel
+image reads reject any supplied paging parameter, including mixed line/offset groups, before reading or
+normalizing pixels, and instruct the caller to retry without start_line, limit, offset, or max_characters.
+Text-only models retain OCR text paging. Vision-capable model calls receive bounded pixels; scripts
+receive metadata. Visible Cherry transcript parts and tool details omit pixels, but a valid context
+checkpoint within the 256 KiB limit can retain them. When rebuilding from transcript alone, read the image
+again if its pixels are needed. Arbitrary paths and directory enumeration remain unavailable.
 
 ### Skill Boundary
 
@@ -922,6 +964,20 @@ desktop event labels or persistence shapes.
   side effects entering the transcript or non-terminal tool calls entering later model history.
 
 
+## Plain HTTP Requests
+
+`http_request` is a deferred built-in tool for ordinary API calls from the device. It takes a full
+HTTP(S) `url`, optional `method` (GET by default), string-valued `headers`, and a string `body`.
+GET and HEAD reject bodies; POST, PUT, PATCH, DELETE and OPTIONS can send one. It uses the shared
+HTTP service without native cookies, a 30-second deadline, and no automatic retries. The base
+approval is `ask` and follows the Agent's existing approval preference.
+
+Results contain the numeric `status`, response `headers`, raw text `body`, and `truncated` flag.
+All HTTP statuses are returned, including non-followed redirects and 4xx/5xx responses. At most
+64 KiB of response bytes are retained, dropping an incomplete trailing UTF-8 character. Network
+failures and timeouts do not prove that a write was not applied; the model must inspect resulting
+state before considering another write. No configuration page or credential management is added.
+
 ## User Questions
 
 `ask_user_question` is a core system tool, available when the model supports tool calls and the
@@ -952,14 +1008,39 @@ A second simultaneous question call is rejected.
 
 Question arguments and successful answers use ordinary persisted tool parts. The transcript shows
 a flat read-only record of every question and answer, associated by `questionId`. Missing, duplicate,
-unknown, or invalid answers reject the whole response without settling the wait. Pending callbacks and waiting state are memory-only, like
-approvals: leaving a route does not cancel the turn, but cancellation, host disposal, and process
-restart invalidate the question. Persisted unanswered questions are not resumable controls.
+unknown, or invalid answers reject the whole response without settling the wait. `ask_user_question`
+parks its waiting tool task durably in Pi so unanswered calls recover across process restarts until
+answered or cancelled, while in-turn confirmation flows (`adapt_skill`) stay memory-only and share
+the single-pending-question mutual exclusion check with durable questions. Leaving a route does not
+cancel the turn; cancellation or Host disposal discards memory-only confirmation waits, and aborting
+the parked turn clears the durable pending question.
 
 A question waits for its answer like an approval wait; the turn has no deadline to expire meanwhile. Background activity uses the existing approval attention phase
-with a question-specific label and releases its keep-alive lease. This does not promise indefinite
+with a question-specific label and retains its keep-alive lease until the turn settles. This does not promise indefinite
 background execution or recovery after the operating system terminates the app.
 
+
+## MCP Connection Management
+
+`mcp_list_servers`, `mcp_get_server`, `mcp_create_server`, and `mcp_update_server` are deferred
+application tools. Reads are automatic; writes follow the Agent's existing approval preference.
+They use the same saved connections and mutation owner as the MCP settings page, so endpoint or
+header changes retire the previous authenticated connection and release a replaced OAuth grant.
+Successful writes invalidate the connection Data API queries even without a visible chat subscriber.
+
+Creation supports remote Streamable HTTP configuration only: name, HTTP(S) endpoint, optional
+static headers, enablement and disabled tool names. An omitted enablement keeps the existing
+disabled-by-default creation behavior. Mobile does not install or run stdio executables.
+Updates require a fresh `updatedAt`; the write transaction rejects concurrent changes. Unspecified
+fields stay unchanged; supplying `headers` replaces the whole map. These tools cannot create
+OAuth grants, configure bundled plugin authorizations, or bind a connection to an Agent.
+
+Receipts expose endpoint origin, header names, enablement and version metadata, never full URLs,
+header values or OAuth references. Saving does not verify connectivity, authentication or execution.
+Unknown write outcomes direct the model to inspect saved state before another write.
+Validation, unsupported configuration and persistence failures use the Runtime's call-failure
+envelope, including sanitized error diagnostics. Pi and Code Mode therefore retain the failed
+outcome instead of treating an error-valued reply as a successful invocation.
 
 ## Agent Management
 
@@ -967,8 +1048,8 @@ Agent management contains `agent_list`, `agent_get`, `agent_create`, and `agent_
 All four are deferred and loaded through `tool_search` for user-directed conversation tasks.
 There is no per-Agent switch and no OS permission requirement. Reads use automatic approval;
 writes start at `ask` and follow the current Agent's approval
-preference, without a second confirmation flow. These tools do not delete Agents, modify avatars,
-or change MCP bindings.
+preference, without a second confirmation flow. These definition tools do not delete Agents.
+Avatar and MCP binding changes use the dedicated application workflows described below.
 
 Creation accepts a name, instructions, and optional definition fields. Omitting `model` lets
 `AgentService` resolve the global default Agent model; omitted capability settings use the same
@@ -982,8 +1063,10 @@ registered `provider::model` string; omitting it preserves the model on update. 
 clear a model; the user does that in the editor. Agent targets are strings validated locally as an
 exact Agent ID or `current`.
 
-`agent_list` supports name search and pagination, returns at most 50 compact records per call,
-and omits instructions. `agent_get` returns the editable definition, `updatedAt`, and current Skill
+`agent_list` lists saved Agents with optional name filtering and pagination. Call with `{}` to browse
+without a name filter; a request to list Agents does not require asking the user for a search keyword.
+It returns at most 50 compact records per call and omits instructions.
+`agent_get` defaults to `view: definition`, returning the editable definition, `updatedAt`, and current Skill
 bindings (`skillId` and `state: enabled | disabled`); both get and
 update accept `current` to refer to the originating conversation's Agent. Update requires that
 version and an explicit field patch. The persistence transaction compares the row timestamp before
@@ -994,6 +1077,11 @@ preserved; this does not change the Skill library's global enablement. Definitio
 changes commit together, so a missing Skill rolls back the whole edit. Changes to the active Agent
 apply to future turns only.
 
+For avatar changes and version-only reads, `agent_get` accepts `view: summary`: it returns only
+`id`, `name`, and `updatedAt`, without instructions or Skill bindings. The definition view remains
+the required source before editing instructions. Both views and all three configuration tools
+refuse organization-delivered Agents before reading bindings, resolving images or changing state.
+
 A call saved before this contract, such as one still awaiting approval, fails validation without
 writing; the model reads the current definition and retries with the new form.
 
@@ -1002,3 +1090,27 @@ chat subscriber. Successful writes render a compact saved-Agent card with a Star
 configured. List/read results remain in the process disclosure. Results omit managed
 avatar paths and credentials. Writes are not automatically replayed: after an uncertain outcome,
 inspect current saved records before deciding whether another write is needed.
+
+`agent_set_avatar` accepts an exact Agent id (or `current`), a fresh `updatedAt` from
+`agent_get` with `view: summary`, and a managed
+image reference. The source must be attached, generated, inside the captured workspace, or read
+through `library_read_file` this turn. No device paths or remote URLs enter its schema. The normal
+avatar workflow normalizes a separate image, conditionally updates the Agent row, compensates the
+new image on a stale-write failure, and removes the previous avatar only after persistence. The
+original library image is unchanged; successful receipts include only the Agent's id, name and
+new updatedAt, without instructions, avatar references or device-local paths.
+
+`agent_list_mcp_servers` reads saved remote servers and current bindings, including disabled servers
+and dangling bindings, with bounded pagination and no endpoint or credential values. It returns
+the server-wide binding's own `updatedAt`, or `null` when absent, and the number of per-tool
+overrides. Bundled plugins remain globally available and do not need per-Agent bindings.
+`agent_set_mcp_binding` enables, disables or removes one server-wide remote binding. It requires
+that binding version (or explicit `null` for creation), rechecks it in the write transaction, and
+preserves every unrelated binding and per-tool override. New bindings start at `ask`; existing
+denials are preserved. A disabled server stays disabled. Binding changes invalidate the Agent's
+binding query and enter subsequent tool catalogs; they do not expand the active turn's snapshot.
+These three tools are deferred, with automatic reads and the existing Agent approval preference
+for writes. They do not configure connections or perform external authorization.
+Validation, resource and persistence failures use the Runtime's call-failure envelope so Pi,
+Code Mode and transcript projection all preserve the failed outcome. Failure messages remain
+sanitized and uncertain writes require reading current state before another write.

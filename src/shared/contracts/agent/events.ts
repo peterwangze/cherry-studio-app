@@ -17,7 +17,7 @@ import {
   AgentViewSchema,
 } from './views';
 
-export const AgentMessageDeltaSchema = z.union([
+export const AgentMessageDeltaSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('part.add'),
     index: z.number().int().nonnegative(),
@@ -42,6 +42,19 @@ export type AgentMessageDelta = z.infer<typeof AgentMessageDeltaSchema>;
 
 export const AgentContextStatusSchema = z.enum(['compacting', 'compaction-failed']).nullable();
 
+/** Current retained context, anchored to the answer of its newest placed input. */
+export const AgentContextUsageSchema = z.strictObject({
+  messageId: z.string().min(1),
+  tokens: z.number().finite().nonnegative(),
+  /** Recovery without a working copy cannot provide a fresh provider measurement. */
+  estimated: z.boolean().optional(),
+  /** The selected answer has an execution copy that can be compacted. */
+  canCompact: z.boolean().optional(),
+  /** Compaction status of the working copy that owns this answer. */
+  contextStatus: AgentContextStatusSchema.optional(),
+});
+export type AgentContextUsage = z.infer<typeof AgentContextUsageSchema>;
+
 export const AgentQueuedInputSchema = z.strictObject({
   turnId: z.string().min(1),
   userMessage: AgentMessageViewSchema,
@@ -49,10 +62,15 @@ export const AgentQueuedInputSchema = z.strictObject({
 });
 export type AgentQueuedInput = z.infer<typeof AgentQueuedInputSchema>;
 
-export const AgentEventSchema = z.union([
+export const AgentEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('queue.updated'), inputs: z.array(AgentQueuedInputSchema) }),
   z.strictObject({ type: z.literal('context.updated'), status: AgentContextStatusSchema }),
-  z.strictObject({ type: z.literal('runtime.failed') }),
+  z.strictObject({
+    type: z.literal('context.usage.updated'),
+    usages: z.array(AgentContextUsageSchema),
+  }),
+  z.strictObject({ type: z.literal('runtime.failed'), retryable: z.literal(false).optional() }),
+  z.strictObject({ type: z.literal('runtime.recovered') }),
   z.strictObject({
     type: z.literal('question.updated'),
     question: AgentPendingQuestionSchema.nullable(),
@@ -71,6 +89,11 @@ export const AgentEventSchema = z.union([
   z.strictObject({
     type: z.literal('turn.deleted'),
     turnId: z.string().min(1),
+    messageIds: z.array(z.string().min(1)).min(1),
+  }),
+  /** One answer branch was removed; other answers can still share its turn. */
+  z.strictObject({
+    type: z.literal('messages.deleted'),
     messageIds: z.array(z.string().min(1)).min(1),
   }),
   z.strictObject({ type: z.literal('approval.requested'), approval: AgentApprovalViewSchema }),
@@ -96,6 +119,8 @@ export const AgentSessionSnapshotSchema = z.strictObject({
   pendingApprovals: z.array(AgentApprovalViewSchema),
   pendingQuestion: AgentPendingQuestionSchema.nullable(),
   contextStatus: AgentContextStatusSchema.optional(),
+  /** One current context per working copy; the selected branch chooses its matching answer. */
+  contextUsages: z.array(AgentContextUsageSchema).optional(),
 });
 export type AgentSessionSnapshot = z.infer<typeof AgentSessionSnapshotSchema>;
 

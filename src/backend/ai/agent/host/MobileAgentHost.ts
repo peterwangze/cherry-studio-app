@@ -69,16 +69,28 @@ export class MobileAgentHost extends BaseService implements AgentProtocol {
     return this.host.quiesce();
   }
 
+  /** Stops spending provider credentials now, as a refused enterprise session requires. */
+  interrupt(reason: Error) {
+    return this.host.suspend(reason);
+  }
+
+  isAccepting = () => this.host.isAccepting();
+  subscribeAccepting = (listener: () => void) => this.host.subscribeAccepting(listener);
   getWorkingStorageSize = () => this.host.getWorkingStorageSize();
   clearWorkingStorage = () => this.host.clearWorkingStorage();
   readReasoning: AgentProtocol['readReasoning'] = (input) => this.host.readReasoning(input);
+  readToolOutput: AgentProtocol['readToolOutput'] = (input) => this.host.readToolOutput(input);
   getSessionStatus = (sessionId: string) => this.host.getSessionStatus(sessionId);
   subscribeSessionStatus = (sessionId: string, listener: () => void) =>
     this.host.subscribeSessionStatus(sessionId, listener);
+  getSessionStatusIds = () => this.host.getSessionStatusIds();
+  subscribeSessionStatuses = (listener: () => void) => this.host.subscribeSessionStatuses(listener);
   startSession: AgentProtocol['startSession'] = (input) => this.host.startSession(input);
   submitMessage: AgentProtocol['submitMessage'] = (input) => this.host.submitMessage(input);
   forkSession: AgentProtocol['forkSession'] = (input) => this.host.forkSession(input);
   retryMessage: AgentProtocol['retryMessage'] = (input) => this.host.retryMessage(input);
+  compactContext: AgentProtocol['compactContext'] = (input) => this.host.compactContext(input);
+  editUserMessage: AgentProtocol['editUserMessage'] = (input) => this.host.editUserMessage(input);
   editMessage: AgentProtocol['editMessage'] = (input) => this.host.editMessage(input);
   selectMessage: AgentProtocol['selectMessage'] = (input) => this.host.selectMessage(input);
   deleteTurn: AgentProtocol['deleteTurn'] = (input) => this.host.deleteTurn(input);
@@ -87,6 +99,8 @@ export class MobileAgentHost extends BaseService implements AgentProtocol {
   cancelTurn: AgentProtocol['cancelTurn'] = (input) => this.host.cancelTurn(input);
   cancelQueuedInput: AgentProtocol['cancelQueuedInput'] = (input) =>
     this.host.cancelQueuedInput(input);
+  steerQueuedInput: AgentProtocol['steerQueuedInput'] = (input) =>
+    this.host.steerQueuedInput(input);
   cancelSubmission: AgentProtocol['cancelSubmission'] = (input) =>
     this.host.cancelSubmission(input);
   respondApproval: AgentProtocol['respondApproval'] = (input) => this.host.respondApproval(input);

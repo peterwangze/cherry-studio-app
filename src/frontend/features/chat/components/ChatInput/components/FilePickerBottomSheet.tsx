@@ -1,8 +1,8 @@
 import UploadIcon from '@cherrystudio/app-icons/icons/upload';
 import { BottomSheet, Button } from '@cherrystudio/ui/components';
-import { useState } from 'react';
+import { type RefObject, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View, type ViewInstance } from 'react-native';
 
 import { useComposerActions, useComposerState } from '@/frontend/components/Composer';
 import {
@@ -10,21 +10,38 @@ import {
   createReadyAttachmentDraft,
   isComposerAttachmentReady,
 } from '@/frontend/components/Composer/utils/composerAttachments';
+import { useCreateFileFolder } from '@/frontend/components/FileFolderPicker';
 import type { ResolvedFileEntry } from '@/frontend/hooks/file';
 import type { FileEntryId } from '@/shared/data/types/file';
 
 import { FilePickerList } from './FilePickerList';
 
 type FilePickerBottomSheetProps = {
+  allowCreateFolder?: boolean;
+  maxAttachments?: number;
   onClose: () => void;
+  onClosed?: () => void;
+  onSelect: () => void;
   onUpload: () => void;
+  open: boolean;
+  returnFocusRef?: RefObject<ViewInstance | null>;
 };
 
 /** Selection belongs to the sheet, so collapsing or recycling a folder never drops its files. */
-export function FilePickerBottomSheet({ onClose, onUpload }: FilePickerBottomSheetProps) {
+export function FilePickerBottomSheet({
+  allowCreateFolder = true,
+  maxAttachments,
+  onClose,
+  onClosed,
+  onSelect,
+  onUpload,
+  open,
+  returnFocusRef,
+}: FilePickerBottomSheetProps) {
   const { t } = useTranslation();
   const { attachments } = useComposerState();
   const { addAttachments } = useComposerActions();
+  const { requestCreate, isCreating } = useCreateFileFolder(null);
   const [selection, setSelection] = useState<ReadonlyMap<FileEntryId, ComposerAttachmentReady>>(
     () => new Map(),
   );
@@ -37,36 +54,74 @@ export function FilePickerBottomSheet({ onClose, onUpload }: FilePickerBottomShe
     (attachment) => !attachedIds.has(attachment.fileEntryId),
   );
   const selectedIds = new Set(selection.keys());
+  const remainingSlots =
+    maxAttachments === undefined ? undefined : Math.max(0, maxAttachments - attachments.length);
+  const isLimitReached =
+    remainingSlots !== undefined && selectedAttachments.length >= remainingSlots;
 
   function toggleFile({ entry, uri }: ResolvedFileEntry) {
     if (!uri || attachedIds.has(entry.id)) return;
     const attachment = createReadyAttachmentDraft({ entry, uri }, `file-entry:${entry.id}`);
     setSelection((current) => {
       const next = new Map(current);
-      if (next.has(entry.id)) next.delete(entry.id);
-      else next.set(entry.id, attachment);
+      if (next.has(entry.id)) {
+        next.delete(entry.id);
+        return next;
+      }
+      if (remainingSlots !== undefined) {
+        const nextSelectedCount = [...next.values()].filter(
+          (item) => !attachedIds.has(item.fileEntryId),
+        ).length;
+        if (nextSelectedCount >= remainingSlots) return current;
+      }
+      next.set(entry.id, attachment);
       return next;
     });
   }
 
   function addSelectedFiles() {
-    if (selectedAttachments.length === 0) return;
-    addAttachments(selectedAttachments);
-    onClose();
+    const filesToAdd =
+      remainingSlots === undefined
+        ? selectedAttachments
+        : selectedAttachments.slice(0, remainingSlots);
+    if (filesToAdd.length === 0) return;
+    addAttachments(filesToAdd);
+    onSelect();
   }
 
   return (
     <BottomSheet
+      onClosed={onClosed}
       footer={
-        selectedAttachments.length > 0 ? (
-          <Button onPress={addSelectedFiles} testID="file-picker-add">
-            {t('chat.filePicker.addSelected', { count: selectedAttachments.length })}
-          </Button>
+        allowCreateFolder || selectedAttachments.length > 0 ? (
+          <View className="flex-row gap-3">
+            {allowCreateFolder ? (
+              <View className="flex-1">
+                <Button
+                  disabled={isCreating}
+                  onPress={requestCreate}
+                  testID="file-picker-create-folder"
+                  variant="secondary"
+                >
+                  {t('library.folders.create')}
+                </Button>
+              </View>
+            ) : null}
+            {selectedAttachments.length > 0 ? (
+              <View className="flex-1">
+                <Button onPress={addSelectedFiles} testID="file-picker-add">
+                  {t('chat.filePicker.addSelected', { count: selectedAttachments.length })}
+                </Button>
+              </View>
+            ) : null}
+          </View>
         ) : undefined
       }
       onClose={onClose}
-      open
-      size="full"
+      open={open}
+      presentation="overlay"
+      returnFocusRef={returnFocusRef}
+      sizes={['large', 'full']}
       testID="file-picker"
       title={t('chat.filePicker.title')}
       titleAlign="center"
@@ -74,7 +129,9 @@ export function FilePickerBottomSheet({ onClose, onUpload }: FilePickerBottomShe
       <View className="px-5">
         <Pressable
           accessibilityRole="button"
-          className="min-h-14 flex-row items-center gap-4 py-2 active:opacity-60"
+          accessibilityState={{ disabled: remainingSlots === 0 }}
+          className="min-h-14 flex-row items-center gap-4 py-2 active:opacity-60 disabled:opacity-40"
+          disabled={remainingSlots === 0}
           onPress={onUpload}
           testID="file-picker-upload"
         >
@@ -93,7 +150,12 @@ export function FilePickerBottomSheet({ onClose, onUpload }: FilePickerBottomShe
           {t('chat.filePicker.recent')}
         </Text>
       </View>
-      <FilePickerList attachedIds={attachedIds} onToggle={toggleFile} selectedIds={selectedIds} />
+      <FilePickerList
+        attachedIds={attachedIds}
+        isSelectionLimitReached={isLimitReached}
+        onToggle={toggleFile}
+        selectedIds={selectedIds}
+      />
     </BottomSheet>
   );
 }

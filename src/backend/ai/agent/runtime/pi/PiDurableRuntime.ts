@@ -1,5 +1,9 @@
-import type { Context, JsonValue } from '@earendil-works/chord';
-import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
+import {
+  calculateContextTokens,
+  estimateMessageTokens,
+} from '@earendil-works/pi-ai/utils/estimate';
 import {
   configure,
   defineDoc,
@@ -7,6 +11,7 @@ import {
   Harness,
   type AgentChange,
   type Conversation,
+  type ConversationDocToken,
   type ConversationId,
   type ContextEdit,
   type EntryDraft,
@@ -18,17 +23,66 @@ import {
   type InputSubmissionDraft,
   type HookApi,
   LiveDoc,
+  InboxDoc,
   type SubmissionRecord,
   type SubmissionId,
   ProviderDoc,
   type Storage,
   type TaskGraph,
+  type TaskId,
+  type Tx,
 } from '@earendil-works/pi-durable';
 
+import type { RuntimeInputParent, RuntimeQueueSelection } from '../durableTypes';
 import { RuntimeOptionsSchema } from '../runtimeSchemas';
 import type { RuntimeOptions } from '../types';
+import { estimatePiContextUsage } from './modelMessages';
+import { PiPendingApprovalsDoc, PiPendingQuestionsDoc } from './piPendingInteractions';
 import { PI_REPLY_EDIT_KIND } from './piReplyEditing';
 import { ToolInstructions } from './piToolInstructions';
+
+function estimateEntryTail(entry: EntryRecord, tokens: number, toolResults: Map<string, number>) {
+  // Edits and compaction can change messages that precede the measurement.
+  if (entry.edits?.length || (entry.head !== undefined && entry.head !== entry.id))
+    return undefined;
+  const messages = entry.model ?? [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (message.role === 'assistant') {
+      if (
+        message.stopReason === 'aborted' ||
+        message.stopReason === 'error' ||
+        message.stopReason === 'deferred'
+      )
+        continue;
+      for (const part of message.content) {
+        if (part.type !== 'toolCall') continue;
+        const result = toolResults.get(part.id);
+        // Pi synthesizes a result when the call is still open.
+        if (result === undefined) return undefined;
+        tokens += result;
+      }
+      toolResults.clear();
+      const usage = message.api === 'cherry' ? 0 : calculateContextTokens(message.usage);
+      if (usage > 0)
+        return {
+          tokens: tokens + usage,
+          measured: true as const,
+          timestamp: message.timestamp,
+          estimated: tokens > 0,
+        };
+    } else if (message.role === 'toolResult') {
+      // In reverse order, the earliest result before the next assistant wins.
+      toolResults.set(message.toolCallId, estimateMessageTokens(message));
+      continue;
+    } else if (message.role === 'system') {
+      // The first system message can move ahead of a measured response.
+      return undefined;
+    }
+    tokens += estimateMessageTokens(message);
+  }
+  return { tokens, measured: false as const };
+}
 
 type PiSessionBinding = {
   conversationId: ConversationId | null;
@@ -40,7 +94,7 @@ const SessionBinding = defineDocFamily<PiSessionBinding, number>({
   kind: 'cherry.session',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (revision) => ({ conversationId: null, revision }),
 });
@@ -56,7 +110,7 @@ const SubmissionMetadata = defineDocFamily<
   kind: 'cherry.submission',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (value) => ({ value }),
 });
@@ -69,7 +123,7 @@ const MessageBinding = defineDocFamily<
   kind: 'cherry.message-binding',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (identity) => identity,
 });
@@ -79,7 +133,7 @@ const RequestOptions = defineDocFamily<{ value: JsonObject }, JsonObject>({
   kind: 'cherry.request-options',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (value) => ({ value }),
 });
@@ -89,7 +143,7 @@ const Configuration = defineDocFamily<{ value: JsonObject }, JsonObject>({
   kind: 'cherry.configuration',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (value) => ({ value }),
 });
@@ -98,7 +152,7 @@ const UsageDelivery = defineDocFamily<{ value: JsonObject; delivered: boolean },
   kind: 'cherry.usage-delivery',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: (value) => ({ value, delivered: false }),
 });
@@ -108,7 +162,7 @@ const UsagePending = defineDocFamily<{ ids: string[] }, null>({
   kind: 'cherry.usage-pending',
   version: 1,
   scope: 'session',
-  checkpointWhen: () => false,
+  checkpointWhen: () => true,
   family: true,
   initial: () => ({ ids: [] }),
 });
@@ -118,7 +172,7 @@ const ResourceScope = defineDoc<{ fileEntryIds: string[] }>({
   kind: 'cherry.resources',
   version: 1,
   scope: 'conversation',
-  checkpointWhen: () => false,
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 32,
   history: 'latest',
   fork: 'current',
   initial: () => ({ fileEntryIds: [] }),
@@ -218,6 +272,9 @@ export class PiDurableRuntime {
   ): Promise<Conversation> {
     const parent = await this.requireSession(source, context);
     const id = await this.harness.commit(async (tx) => {
+      const sourceBinding = await tx.doc(SessionBinding, source, 0);
+      if (sourceBinding.conversationId !== parent.id)
+        throw new Error('The source working copy changed before the fork.');
       const binding = await tx.doc(SessionBinding, seed.sessionId, seed.revision);
       assertWorkingCopy(binding);
       if (binding.conversationId !== null) throw new Error('The working copy already exists.');
@@ -476,6 +533,12 @@ export class PiDurableRuntime {
     record: SubmissionRecord,
     context: Context = BACKGROUND_CONTEXT,
   ) {
+    const next = (await this.nextInput(sessionId, record, context))?.record.entry;
+    if (next !== undefined) {
+      return (
+        await this.history(sessionId, 1, undefined, context, { maxEntryId: (next - 1) as EntryId })
+      ).entries[0]?.id;
+    }
     if (record.type !== 'input' || record.status !== 'done') return undefined;
     const conversation = await this.requireSession(sessionId, context);
     const metadata =
@@ -490,6 +553,32 @@ export class PiDurableRuntime {
     return edited !== undefined && (await this.storage.entry(conversation.id, edited, context))
       ? edited
       : record.answer;
+  }
+
+  async nextInput(
+    sessionId: string,
+    record: SubmissionRecord,
+    context: Context = BACKGROUND_CONTEXT,
+  ) {
+    if (record.entry === undefined) return undefined;
+    const conversation = await this.requireSession(sessionId, context);
+    const next = await this.harness.commit(async () => {
+      const candidates: SubmissionRecord[] = [];
+      let origin: ConversationId | undefined = conversation.id;
+      while (origin !== undefined) {
+        const index = await this.submissionIndex(origin, context);
+        for (const [entry, input] of index.entries)
+          if (input.type === 'input' && entry > record.entry!) candidates.push(input);
+        origin = (await this.storage.conversation(origin, context))?.parent?.conversationId;
+      }
+      // Correlation is cached; read only candidate boundaries, not every later model/tool body.
+      for (const candidate of candidates.sort((a, b) => a.entry! - b.entry!))
+        if (await this.storage.entry(conversation.id, candidate.entry!, context)) return candidate;
+      return undefined;
+    }, context);
+    return next
+      ? { record: next, metadata: await this.submissionMetadata(next, context) }
+      : undefined;
   }
 
   /** A fork through `at` cannot see a later edit of the history it inherits. */
@@ -613,13 +702,199 @@ export class PiDurableRuntime {
   /** Queued withdrawal never turns into cancellation of an already placed run. */
   async withdrawInput(sessionId: string, requestId: string, context: Context = BACKGROUND_CONTEXT) {
     const conversation = await this.requireSession(sessionId, context);
-    const record = await this.harness.commit(
-      (tx) => tx.submissionByRequest(conversation.id, requestId),
-      context,
-    );
-    return record
-      ? this.harness.abortSubmission(record.id, context, conversation.id)
-      : ('not_found' as const);
+    return conversation.commit(async (tx) => {
+      const record = await tx.submissionByRequest(conversation.id, requestId);
+      if (!record) return 'not_found' as const;
+      if (record.status !== 'queued')
+        return record.status === 'placed' ? ('already_placed' as const) : ('settled' as const);
+      const removed = await tx.doc(SubmissionMetadata, metadataKey(conversation.id, requestId), {});
+      const parent = (removed.value.metadata as JsonObject | undefined)?.parentMessageId;
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      // Read and repair successors in the same native commit as withdrawal. A promotion may
+      // have moved this input since the UI/Host captured it; only this predecessor is authoritative.
+      for (const item of inbox.items) {
+        if (item.id === record.id || item.mode === 'write') continue;
+        const successor = await tx.submission(item.id);
+        if (!successor?.requestId) continue;
+        const document = await tx.doc(
+          SubmissionMetadata,
+          metadataKey(conversation.id, successor.requestId),
+          {},
+        );
+        const metadata = document.value.metadata as JsonObject | undefined;
+        if (metadata?.parentMessageId === removed.value.assistantMessageId && parent !== undefined)
+          document.value.metadata = { ...metadata, parentMessageId: parent };
+      }
+      inbox.items = inbox.items.filter((item) => item.id !== record.id);
+      tx.settleSubmission(record.id, { status: 'unanswered', reason: 'aborted' });
+      return 'aborted' as const;
+    }, context);
+  }
+
+  async inputParents(
+    sessionId: string,
+    userMessageIds: readonly string[],
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<RuntimeInputParent[]> {
+    const conversation = await this.requireSession(sessionId, context);
+    return conversation.commit(async (tx) => {
+      const result: RuntimeInputParent[] = [];
+      for (const id of userMessageIds) {
+        const binding = await tx.doc(MessageBinding, metadataKey(conversation.id, id), {
+          requestId: '',
+          role: 'user',
+        });
+        if (!binding.requestId) continue;
+        const document = await tx.doc(
+          SubmissionMetadata,
+          metadataKey(conversation.id, binding.requestId),
+          {},
+        );
+        const value = document.value;
+        const parent = (value.metadata as JsonObject | undefined)?.parentMessageId;
+        if (
+          typeof value.userMessageId === 'string' &&
+          typeof value.assistantMessageId === 'string' &&
+          (typeof parent === 'string' || parent === null)
+        )
+          result.push({
+            userMessageId: value.userMessageId,
+            assistantMessageId: value.assistantMessageId,
+            parentMessageId: parent,
+          });
+      }
+      return result;
+    }, context);
+  }
+
+  /** Replace a queued input atomically; native admission owns boundaries and request deduplication. */
+  async steerInput(
+    sessionId: string,
+    requestId: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<{
+    status: 'accepted' | 'already-started' | 'not-found';
+    selection?: RuntimeQueueSelection;
+  }> {
+    const conversation = await this.requireSession(sessionId, context);
+    return conversation.commit(async (tx) => {
+      const original = await tx.submissionByRequest(conversation.id, requestId);
+      if (!original) return { status: 'not-found' as const };
+      const replacementId = `${requestId}:steer`;
+      if (await tx.submissionByRequest(conversation.id, replacementId))
+        return { status: 'accepted' as const };
+      if (original.status !== 'queued') return { status: 'already-started' as const };
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      const item = inbox.items.find((candidate) => candidate.id === original.id);
+      if (!item || item.mode === 'write') return { status: 'not-found' as const };
+      const originalMetadata = await tx.doc(
+        SubmissionMetadata,
+        metadataKey(conversation.id, requestId),
+        {},
+      );
+      const nextMetadata = await tx.doc(
+        SubmissionMetadata,
+        metadataKey(conversation.id, replacementId),
+        {
+          ...originalMetadata.value,
+          requestId: replacementId,
+          metadata: { ...(originalMetadata.value.metadata as JsonObject), steer: true },
+        },
+      );
+      const aliases = await Promise.all(
+        [originalMetadata.value.userMessageId, originalMetadata.value.assistantMessageId].map(
+          (id, index) =>
+            tx.doc(MessageBinding, metadataKey(conversation.id, id as string), {
+              requestId,
+              role: index === 0 ? 'user' : 'assistant',
+            }),
+        ),
+      );
+      const queued = await Promise.all(
+        inbox.items
+          .filter((entry) => entry.mode !== 'write')
+          .map(async (entry) => {
+            const record = await tx.submission(entry.id);
+            if (!record?.requestId) throw new Error('A queued input has no request identity.');
+            return {
+              entry,
+              document: await tx.doc(
+                SubmissionMetadata,
+                metadataKey(conversation.id, record.requestId),
+                {},
+              ),
+            };
+          }),
+      );
+      const live = await tx.doc(LiveDoc, conversation.id);
+      const oldParents = new Set(
+        queued.map(
+          ({ document }) => (document.value.metadata as JsonObject | undefined)?.parentMessageId,
+        ),
+      );
+      const oldTail = queued.find(
+        ({ document }) => !oldParents.has(document.value.assistantMessageId),
+      )?.document.value.assistantMessageId;
+      const activeId = live.run?.inputs.at(-1);
+      const active = activeId === undefined ? undefined : await tx.submission(activeId);
+      const activeMetadata = active?.requestId
+        ? await tx.doc(SubmissionMetadata, metadataKey(conversation.id, active.requestId), {})
+        : undefined;
+      const queuedAnswers = new Set(
+        queued.map(({ document }) => document.value.assistantMessageId),
+      );
+      const first = queued.find(
+        ({ document }) =>
+          !queuedAnswers.has(
+            (document.value.metadata as JsonObject | undefined)?.parentMessageId ?? null,
+          ),
+      );
+      let parent =
+        activeMetadata?.value.assistantMessageId ??
+        (first?.document.value.metadata as JsonObject | undefined)?.parentMessageId ??
+        null;
+      const before = queued.filter(
+        ({ entry }) => entry.id !== original.id && entry.mode === 'steer',
+      );
+      const after = queued.filter(
+        ({ entry }) => entry.id !== original.id && entry.mode === 'followUp',
+      );
+      for (const document of [
+        ...before.map((entry) => entry.document),
+        nextMetadata,
+        ...after.map((entry) => entry.document),
+      ]) {
+        document.value.metadata = {
+          ...(document.value.metadata as JsonObject),
+          parentMessageId: parent,
+        };
+        parent = document.value.assistantMessageId;
+      }
+      // Native final boundaries preserve inbox order when taking steers and a follow-up together.
+      // Hold follow-ups aside inside this commit so admission appends the new steer after older
+      // steers, matching the parent chain above. If the run just ended, native admission starts
+      // the steer first; restoring the follow-ups in the same commit keeps them durable and queued.
+      inbox.items = inbox.items.filter(
+        (entry) => entry.id !== original.id && entry.mode !== 'followUp',
+      );
+      await conversation.admit(tx, {
+        type: 'input',
+        requestId: replacementId,
+        content: item.content,
+        ...(item.entry ? { entry: item.entry } : {}),
+        whenBusy: 'steer',
+      });
+      inbox.items.push(...after.map(({ entry }) => entry));
+      tx.settleSubmission(original.id, { status: 'unanswered', reason: 'aborted' });
+      originalMetadata.value.supersededBy = replacementId;
+      for (const alias of aliases) alias.requestId = replacementId;
+      return {
+        status: 'accepted' as const,
+        ...(typeof oldTail === 'string' && typeof parent === 'string' && oldTail !== parent
+          ? { selection: { from: oldTail, to: parent } }
+          : {}),
+      };
+    }, context);
   }
 
   /** Discover working copies so the Host can compare their revisions with Cherry before recovery. */
@@ -693,6 +968,130 @@ export class PiDurableRuntime {
     return conversation.watch(context);
   }
 
+  /** Read the effective context, including compaction, reset and reply edits, at a watch frame. */
+  async contextUsageEstimate(sessionId: string, at: EntryId) {
+    const conversation = await this.requireSession(sessionId, BACKGROUND_CONTEXT);
+    const recent = await this.estimateContextTail(conversation, at);
+    if (recent) return recent;
+    const view = await conversation.context(BACKGROUND_CONTEXT, { at });
+    const estimate = estimatePiContextUsage(view.messages);
+    return {
+      tokens: estimate.tokens,
+      ...(estimate.lastUsageIndex === null || estimate.trailingTokens > 0
+        ? { estimated: true }
+        : {}),
+    };
+  }
+
+  private async estimateContextTail(
+    conversation: Conversation,
+    at: EntryId,
+  ): Promise<{ tokens: number; estimated?: true } | undefined> {
+    const context = BACKGROUND_CONTEXT;
+    const head = await conversation.commit(async (tx) => {
+      await tx.waitForEntryPublication(conversation.id);
+      return this.storage.findLatestHeadMarker(conversation.id, at, context);
+    }, context);
+    const query = {
+      order: 'descending',
+      maxEntryId: at,
+      ...(head ? { minEntryId: head.id } : {}),
+    } as const;
+    let tokens = 0;
+    const toolResults = new Map<string, number>();
+    let cursor: Cursor | undefined;
+    do {
+      const page = await conversation.entries(query, 16, cursor, context);
+      if (!cursor && page.items[0]?.id !== at)
+        throw new Error(`Entry ${at} is not visible from conversation ${conversation.id}`);
+      for (const entry of page.items) {
+        const result = estimateEntryTail(entry, tokens, toolResults);
+        if (result === undefined) return undefined;
+        if (result.measured) {
+          // A newer compaction summary can invalidate a retained usage measurement.
+          if (head?.model?.some((message) => message.timestamp > result.timestamp))
+            return undefined;
+          // A rebuilt checkpoint places its summary immediately after an empty reset.
+          if (head && !head.model?.length && entry.id > head.id) {
+            const prefix = await conversation.entries(
+              {
+                order: 'ascending',
+                minEntryId: (head.id + 1) as EntryId,
+                maxEntryId: (entry.id - 1) as EntryId,
+              },
+              2,
+              undefined,
+              context,
+            );
+            if (
+              prefix.items.some((item) =>
+                item.model?.some((message) => message.timestamp > result.timestamp),
+              )
+            )
+              return undefined;
+          }
+          return { tokens: result.tokens, ...(result.estimated ? { estimated: true } : {}) };
+        }
+        tokens = result.tokens;
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return { tokens, estimated: true };
+  }
+
+  /** Restore an idle observer's branch anchor, even when compaction removed the input from context. */
+  async latestInput(sessionId: string, through: EntryId) {
+    const [latest] = await this.placedInputs(sessionId, { limit: 1, maxEntryId: through });
+    return latest;
+  }
+
+  async placedInputs(
+    sessionId: string,
+    query: { limit: number; maxEntryId?: EntryId; requestIds?: readonly string[] },
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ record: SubmissionRecord; metadata?: JsonObject }[]> {
+    const requestIds = query.requestIds && new Set(query.requestIds);
+    if (!Number.isSafeInteger(query.limit) || query.limit < 1 || requestIds?.size === 0) return [];
+    const conversation = await this.requireSession(sessionId, context);
+    const matched = await this.harness.commit(async (tx) => {
+      // The publication observer updates the submission index before the wait resolves.
+      if (!requestIds) await tx.waitForEntryPublication(conversation.id);
+
+      const records: SubmissionRecord[] = [];
+      // Global entry IDs increase. Each fork's own entries are newer than its inherited prefix.
+      for await (const { origin, upper } of this.forkLineage(
+        conversation.id,
+        query.maxEntryId,
+        context,
+      )) {
+        const candidates: SubmissionRecord[] = [];
+        if (requestIds) {
+          for (const requestId of requestIds) {
+            const input = await tx.submissionByRequest(origin, requestId);
+            if (input?.type === 'input' && input.entry !== undefined && input.entry <= upper)
+              candidates.push(input);
+          }
+        } else {
+          const index = await this.submissionIndex(origin, context);
+          for (const [entry, input] of index.entries)
+            if (input.type === 'input' && entry <= upper) candidates.push(input);
+        }
+        for (const candidate of candidates.sort((a, b) => b.entry! - a.entry!)) {
+          if (!(await this.storage.entry(conversation.id, candidate.entry!, context))) continue;
+          records.push(candidate);
+          if (records.length === query.limit) return records;
+        }
+      }
+      return records;
+    }, context);
+    return Promise.all(
+      matched.map(async (record) => ({
+        record,
+        metadata: await this.submissionMetadata(record, context),
+      })),
+    );
+  }
+
   /** Register before attaching the view: a coalesced watch can miss a whole short run. */
   async observeSubmissions(
     sessionId: string,
@@ -714,9 +1113,96 @@ export class PiDurableRuntime {
     return () => observation.detach();
   }
 
+  observePendingInteractions(conversationId: ConversationId, listener: () => void) {
+    const observation = this.harness.observeCommits({
+      advance: ({ changes }) => {
+        if (
+          changes.some(
+            (change) =>
+              change.type === 'document' &&
+              change.conversationId === conversationId &&
+              (change.record.kind === PiPendingApprovalsDoc.definition.kind ||
+                change.record.kind === PiPendingQuestionsDoc.definition.kind),
+          )
+        )
+          listener();
+      },
+      end: () => {},
+    });
+    return () => observation.detach();
+  }
+
+  observeSubmissionMetadata(listener: () => void) {
+    const observation = this.harness.observeCommits({
+      advance: ({ changes }) => {
+        if (
+          changes.some(
+            (change) =>
+              change.type === 'document' &&
+              change.record.kind === SubmissionMetadata.definition.kind,
+          )
+        )
+          listener();
+      },
+      end: () => {},
+    });
+    return () => observation.detach();
+  }
+
+  snapshotDocument<T extends JsonObject>(
+    token: ConversationDocToken<T>,
+    conversationId: ConversationId,
+    context: Context = BACKGROUND_CONTEXT,
+  ) {
+    return this.harness.snapshot(token, conversationId, context);
+  }
+
+  commit(change: (tx: Tx) => Promise<void>, context: Context) {
+    return this.harness.commit(change, context);
+  }
+
+  async commitConversation<T>(
+    sessionId: string,
+    change: (tx: Tx, conversationId: ConversationId) => Promise<T>,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<T> {
+    const conversation = await this.requireSession(sessionId, context);
+    return conversation.commit((tx) => change(tx, conversation.id), context);
+  }
+
   async stop(sessionId: string, context: Context = BACKGROUND_CONTEXT) {
     const conversation = await this.requireSession(sessionId, context);
     await conversation.abort(context, { background: true });
+  }
+
+  async compactContext(sessionId: string, signal: AbortSignal) {
+    const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+    const conversation = await this.requireSession(sessionId, context);
+    const live = await this.harness.snapshot(LiveDoc, conversation.id, context);
+    const background =
+      !live?.run &&
+      live?.compactions?.length === 1 &&
+      !live.compactions[0]!.blocking &&
+      live.compactions[0]!.trigger !== 'manual'
+        ? live.compactions[0]!.taskId
+        : undefined;
+    if (live?.run || (live?.compactions?.length && !background)) return 'busy' as const;
+    try {
+      const task = background ?? (await conversation.compact(undefined, context));
+      const { state } = await this.harness.waitForTask(task, context);
+      if (state.outcome.status !== 'completed')
+        throw new Error('The conversation could not be summarized.');
+      const { entryId, submissionId } = state.outcome.result;
+      if (submissionId !== undefined) {
+        const submission = await this.harness.submission(submissionId, context);
+        if ((await submission?.wait(context))?.status !== 'done')
+          throw new Error('The summary could not be committed.');
+        return 'compacted' as const;
+      }
+      return entryId !== undefined ? ('compacted' as const) : ('unchanged' as const);
+    } finally {
+      if (!background && signal.aborted) await conversation.abort(BACKGROUND_CONTEXT);
+    }
   }
 
   inspect(context: Context = BACKGROUND_CONTEXT) {
@@ -743,6 +1229,21 @@ export class PiDurableRuntime {
     } finally {
       this.unsubscribeCommits();
       this.submissionIndexes.clear();
+    }
+  }
+
+  private async *forkLineage(
+    origin: ConversationId,
+    maxEntryId: EntryId | undefined,
+    context: Context,
+  ) {
+    let upper = maxEntryId ?? Number.POSITIVE_INFINITY;
+    while (true) {
+      yield { origin, upper };
+      const parent = (await this.storage.conversation(origin, context))?.parent;
+      if (!parent) return;
+      upper = Math.min(upper, parent.at);
+      origin = parent.conversationId;
     }
   }
 
@@ -779,8 +1280,8 @@ export class PiDurableRuntime {
   }
 
   /**
-   * Retire app bindings through the public kernel API. The now-unreachable log is reclaimed when
-   * the idle runtime file is discarded; no code depends on upstream SQL tables.
+   * Retire app bindings through the public kernel API, keeping identities inherited by bound forks.
+   * Retired history is reclaimed when the idle runtime file is discarded; no upstream SQL is used.
    */
   async retireSession(sessionId: string, context: Context = BACKGROUND_CONTEXT) {
     const binding = await this.binding(sessionId, context);
@@ -804,9 +1305,24 @@ export class PiDurableRuntime {
       next = page.next;
     } while (next);
     await this.harness.commit(async (tx) => {
+      // Forks retain their ancestors' entry IDs and read display identities in those origins.
+      // Scan conversations inside tx so staged concurrent forks are visible before retiring metadata.
+      let inherited = false;
+      let cursor: Cursor | undefined;
+      do {
+        const page = await tx.scanConversations({}, 256, cursor);
+        for (const conversation of page.items) {
+          if (conversation.parent?.conversationId === conversationId) {
+            inherited = true;
+            break;
+          }
+        }
+        cursor = page.next;
+      } while (cursor && !inherited);
       await tx.retireDoc(SessionBinding, sessionId);
       await tx.retireDoc(Configuration, sessionId);
       if (provider) await tx.retireDoc(RequestOptions, provider.sessionId);
+      if (inherited) return;
       for (const requestId of requestIds)
         await tx.retireDoc(SubmissionMetadata, metadataKey(conversationId, requestId));
       for (const messageId of messageIds)
@@ -848,7 +1364,7 @@ function jsonOptions(options: RuntimeOptions): JsonObject {
 }
 
 /** Compare detached JSON independent of object property insertion order. */
-function canonicalJson(value: JsonValue): string {
+export function canonicalJson(value: JsonValue): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value !== null && typeof value === 'object')
     return `{${Object.keys(value)
@@ -875,9 +1391,13 @@ export function hasRunnablePiTasks(graph: TaskGraph, now = Date.now()): boolean 
       case 'running':
         return true;
       case 'sleeping':
-        return task.state.until <= now;
-      case 'waiting':
-        return task.state.on.every((id) => graph.tasks[String(id)] === undefined);
+        return task.state.until !== undefined && task.state.until <= now;
+      case 'waiting': {
+        const isSettled = (id: TaskId) => graph.tasks[String(id)] === undefined;
+        return task.state.policy === 'any'
+          ? task.state.on.some(isSettled)
+          : task.state.on.every(isSettled);
+      }
     }
   });
 }

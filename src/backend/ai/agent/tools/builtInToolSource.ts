@@ -19,6 +19,10 @@ import { MODEL_CAPABILITY } from '@cherrystudio/provider-registry';
 import { Platform } from 'react-native';
 
 import type { AiUsageAttributionResolver } from '@/backend/ai/AiService';
+import {
+  agentGlobalSkillService,
+  type AgentGlobalSkillService,
+} from '@/backend/data/services/AgentGlobalSkillService';
 import { agentService } from '@/backend/data/services/AgentService';
 import type { ModelService } from '@/backend/data/services/ModelService';
 import { fileContent } from '@/backend/services/file/fileContent';
@@ -31,13 +35,14 @@ import {
   type PermissionStatuses,
 } from '@/shared/contracts';
 import type { DocumentParserMode } from '@/shared/contracts/fileAttachment';
-import type { VoiceModule } from '@/shared/contracts/voice';
+import type { VoiceEngineId, VoiceModule } from '@/shared/contracts/voice';
 import { loggerService } from '@/shared/core/logger/LoggerService';
 import { isDataApiError } from '@/shared/data/api/errors';
 import {
   type BuiltInToolDescriptor,
   BUILT_IN_TOOL_DESCRIPTORS,
 } from '@/shared/data/types/builtInTool';
+import type { DesktopDispatchSessionRef } from '@/shared/data/types/desktopDispatchTool';
 import { FileEntryIdSchema } from '@/shared/data/types/file';
 import { createUniqueModelId } from '@/shared/data/types/model';
 import type { WebSearchCapability } from '@/shared/data/types/webSearch';
@@ -45,8 +50,17 @@ import type { WebSearchCapability } from '@/shared/data/types/webSearch';
 import type { TurnToolResources } from '../resources/managedFileResolver';
 import { managedFileResolver } from '../resources/managedFileResolver';
 import type { RuntimeModel, RuntimeTool } from '../runtime';
+import {
+  createAgentConfigurationTools,
+  type AgentConfigurationAccess,
+} from './agentConfigurationTools';
 import { createAgentManagementTools, type AgentManagementData } from './agentManagementTools';
 import { type AskUserQuestion, createAskUserQuestionTool } from './askUserQuestionTool';
+import {
+  createDesktopDispatchTools,
+  isDispatchDevice,
+  type DesktopDispatchAccess,
+} from './desktopDispatchTools';
 import {
   createCalendarTools,
   createHealthTools,
@@ -60,6 +74,8 @@ import {
   type FileLibraryTrashAccess,
 } from './fileLibraryManagementTools';
 import { createFileLibraryTools } from './fileLibraryTools';
+import { createHttpRequestTool } from './httpRequestTool';
+import { createMcpManagementTools, type McpManagementAccess } from './mcpManagementTools';
 import { officeFiles } from './officeFiles';
 import { createOfficeTools } from './officeTools';
 import {
@@ -68,10 +84,13 @@ import {
   type PaintingToolDependencies,
   resolveConfiguredPaintingModel,
 } from './painting';
-import { createReadFileTool } from './readFileTool';
+import { createReadFileContentReader, createReadFileTool } from './readFileTool';
 import { createRunJsTool } from './runJsTool';
+import { createSkillInventoryTool } from './skill/skillInventoryTool';
+import { createSshFileTools } from './sshFileTools';
+import { createSshListConnectionsTool, createSshTool, type SshToolAccess } from './sshTool';
 import { createTranscribeAudioTool } from './transcribeAudioTool';
-import { createWebTools, type WebSearchToolDependencies } from './web';
+import { createDownloadFileTool, createWebTools, type WebSearchToolDependencies } from './web';
 import { WorkspaceFileAccess } from './workspaceFileAccess';
 import { createWriteFileTool } from './writeFileTool';
 
@@ -100,6 +119,7 @@ export type SystemCapabilitySource = {
   /** The tools this turn may use; empty when the model cannot call any. */
   getTools(input: {
     workspaceFolderId?: string | null;
+    sessionId?: string;
     agentId?: string;
     /** The Host's response channel for `ask_user_question`. */
     askUser: AskUserQuestion;
@@ -107,6 +127,7 @@ export type SystemCapabilitySource = {
     model: RuntimeModel;
     acceptsImages: boolean;
     resources: TurnToolResources;
+    dispatchedDesktopSessions?: readonly DesktopDispatchSessionRef[];
     /** Attribution for provider calls a tool makes; read when the tool runs. */
     resolveUsageAttribution?: AiUsageAttributionResolver;
   }): Promise<readonly RuntimeTool[]>;
@@ -114,8 +135,9 @@ export type SystemCapabilitySource = {
 
 export type SystemCapabilitySourceDependencies = DeviceToolDependencies &
   WebSearchToolDependencies & {
-    voice?: Pick<VoiceModule, 'getTranscriptionStatus' | 'transcribeAudio'>;
+    voice?: Pick<VoiceModule, 'getReadyTranscriptionEngine' | 'transcribeAudio'>;
     agents: AgentManagementData;
+    skillLibrary: Pick<AgentGlobalSkillService, 'list' | 'countLibrary'>;
     trash: FileLibraryTrashAccess;
     /** Null on clients built without the native sandbox, omitting JS and Office tools. */
     jsSandbox: JsSandbox | null;
@@ -123,6 +145,8 @@ export type SystemCapabilitySourceDependencies = DeviceToolDependencies &
     platform: string;
     preference: PaintingToolDependencies['preference'];
     supportsToolCalling(model: RuntimeModel): Promise<boolean>;
+    agentConfiguration?: AgentConfigurationAccess;
+    desktopDispatch?: DesktopDispatchAccess;
   };
 
 /**
@@ -132,12 +156,16 @@ export type SystemCapabilitySourceDependencies = DeviceToolDependencies &
  * generations, so reaching for one here would capture a stale binding.
  */
 export type SystemCapabilityServices = {
-  voice?: Pick<VoiceModule, 'getTranscriptionStatus' | 'transcribeAudio'>;
+  mcpManagement?: McpManagementAccess;
+  voice?: Pick<VoiceModule, 'getReadyTranscriptionEngine' | 'transcribeAudio'>;
+  ssh?: SshToolAccess;
+  desktopDispatch?: DesktopDispatchAccess;
   ai: PaintingToolDependencies['ai'];
   model: Pick<ModelService, 'getById'>;
   preference: PaintingToolDependencies['preference'];
   webSearch: WebSearchToolDependencies['webSearch'];
   trash: FileLibraryTrashAccess;
+  agentConfiguration?: AgentConfigurationAccess;
 };
 
 export function createSystemCapabilitySource(
@@ -147,11 +175,13 @@ export function createSystemCapabilitySource(
   return {
     async getTools({
       workspaceFolderId,
+      sessionId,
       agentId,
       askUser,
       model,
       acceptsImages,
       resources,
+      dispatchedDesktopSessions,
       documentParserMode,
       resolveUsageAttribution,
     }) {
@@ -166,10 +196,7 @@ export function createSystemCapabilitySource(
       const workspaceName = workspaceFolderId
         ? (await fileAccess.library.folder(workspaceFolderId))?.name
         : undefined;
-      const transcriptionReady = await deps.voice
-        ?.getTranscriptionStatus()
-        .then((status) => status === 'ready')
-        .catch(() => false);
+      const transcriptionEngine = await deps.voice?.getReadyTranscriptionEngine().catch(() => null);
       const catalog = createCatalog(
         deps,
         scope,
@@ -181,15 +208,61 @@ export function createSystemCapabilitySource(
         fileAccess,
         workspaceName,
         acceptsImages,
-        transcriptionReady ?? false,
+        transcriptionEngine ?? null,
       );
+      if (services.mcpManagement) {
+        for (const tool of createMcpManagementTools(services.mcpManagement))
+          catalog.set(tool.providerName, tool);
+      }
+      if (deps.desktopDispatch && sessionId) {
+        const devices = await deps.desktopDispatch.connections
+          .list()
+          .then(({ items }) => items.filter(isDispatchDevice))
+          .catch((error: unknown) => {
+            logger.warn(
+              'Desktop connection lookup failed; omitting desktop delegation',
+              error as Error,
+            );
+            return [];
+          });
+        if (devices.length) {
+          for (const tool of createDesktopDispatchTools(
+            deps.desktopDispatch,
+            fileAccess,
+            managedFileResolver,
+            dispatchedDesktopSessions ?? [],
+            { devices, availableFiles: resources.availableFiles, localSessionId: sessionId },
+          ))
+            catalog.set(tool.providerName, tool);
+        }
+      }
+      if (sessionId && services.ssh?.isAvailable()) {
+        const listConnections = createSshListConnectionsTool(services.ssh, sessionId);
+        catalog.set(listConnections.providerName, listConnections);
+        const target = await services.ssh.resolveAgentTarget(sessionId);
+        if (
+          target &&
+          (target.profile.aiPermissions.read || target.profile.aiPermissions.writeAndExecute)
+        ) {
+          for (const tool of [
+            createSshTool(services.ssh, sessionId, target),
+            ...createSshFileTools(services.ssh, sessionId, target, fileAccess),
+          ]) {
+            catalog.set(tool.providerName, tool);
+          }
+        }
+      }
       return BUILT_IN_TOOL_DESCRIPTORS.flatMap((descriptor) => {
         const policy = resolveApproval(descriptor, scope);
         const tool = catalog.get(descriptor.capabilityId);
         return policy && tool
           ? [
               bindTurnResources(
-                { ...tool, ...policy, effect: descriptor.effect ?? 'write' },
+                {
+                  ...tool,
+                  ...policy,
+                  effect: descriptor.effect ?? 'write',
+                },
                 resources,
               ),
             ]
@@ -271,12 +344,17 @@ function createCatalog(
   fileAccess: WorkspaceFileAccess,
   workspaceName: string | undefined,
   acceptsImages: boolean,
-  transcriptionReady: boolean,
-): ReadonlyMap<string, RuntimeTool> {
+  transcriptionEngine: VoiceEngineId | null,
+): Map<string, RuntimeTool> {
   const deviceDeps: DeviceToolDependencies = { devicePermissions: deps.devicePermissions };
+  const readContent = createReadFileContentReader(managedFileResolver, documentParserMode);
   const tools = [
     createAskUserQuestionTool(askUser),
+    ...(deps.agentConfiguration
+      ? createAgentConfigurationTools(deps.agentConfiguration, fileAccess, deps.agents, agentId)
+      : []),
     ...createAgentManagementTools(deps.agents, agentId),
+    createSkillInventoryTool(deps.skillLibrary, agentId),
     createEditFileTool(
       {
         createTextEntry: fileContent.createTextEntry,
@@ -293,10 +371,11 @@ function createCatalog(
       documentParserMode,
       fileAccess,
       acceptsImages,
+      readContent,
     ),
     createWriteFileTool(fileContent, fileAccess),
-    ...(transcriptionReady && deps.voice
-      ? [createTranscribeAudioTool(deps.voice, fileAccess)]
+    ...(transcriptionEngine && deps.voice
+      ? [createTranscribeAudioTool(deps.voice, fileAccess, transcriptionEngine)]
       : []),
     ...createFileLibraryTools(
       fileAccess,
@@ -304,6 +383,7 @@ function createCatalog(
       documentParserMode,
       workspaceName,
       acceptsImages,
+      readContent,
     ),
     ...createFileLibraryManagementTools(fileAccess.library, deps.trash),
     // Office jobs read and write their files natively, which older clients cannot do.
@@ -315,6 +395,8 @@ function createCatalog(
     ...createHealthTools(deviceDeps),
     ...createLocationTools(deviceDeps),
     ...createWebTools({ webSearch: deps.webSearch }),
+    createHttpRequestTool(),
+    createDownloadFileTool(fileAccess.folderId),
     createGenerateImageTool(
       {
         ...deps.painting,
@@ -437,7 +519,10 @@ function resolveDependencies(
   return {
     voice: overrides.voice ?? services.voice,
     agents: overrides.agents ?? agentService,
+    skillLibrary: overrides.skillLibrary ?? agentGlobalSkillService,
     trash: overrides.trash ?? services.trash,
+    agentConfiguration: overrides.agentConfiguration ?? services.agentConfiguration,
+    desktopDispatch: overrides.desktopDispatch ?? services.desktopDispatch,
     devicePermissions: overrides.devicePermissions ?? devicePermissions,
     jsSandbox: overrides.jsSandbox !== undefined ? overrides.jsSandbox : createJsSandbox(),
     painting: overrides.painting ?? productionPaintingDependencies(services),

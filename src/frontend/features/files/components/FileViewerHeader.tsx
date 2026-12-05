@@ -2,10 +2,12 @@ import EllipsisIcon from '@cherrystudio/app-icons/icons/ellipsis';
 import { type MenuItem } from '@cherrystudio/ui/components';
 import { useTranslation } from 'react-i18next';
 
-import { useShareFile } from '@/frontend/appShell/fileExport';
 import { HeaderChrome, useRouteHeaderLeadingAction } from '@/frontend/appShell/header';
-import { fileEntryPreviewKind, useOpenFileEntry } from '@/frontend/components/FileEntryPreview';
-import type { ResolvedFile } from '@/shared/contracts/file';
+import { useShareFile } from '@/frontend/appShell/sharing';
+import { useOpenFileEntry } from '@/frontend/components/FileEntryPreview';
+
+import type { FileViewerSource } from '../fileViewerSource';
+import { useSaveFileToLibrary } from '../hooks/useSaveFileToLibrary';
 
 const EMPTY_ITEMS: readonly MenuItem[] = [];
 
@@ -13,18 +15,28 @@ export function FileViewerHeader({
   file,
   items = EMPTY_ITEMS,
 }: {
-  file: ResolvedFile;
+  file: FileViewerSource;
   items?: readonly MenuItem[];
 }) {
   const { t } = useTranslation();
   const leadingAction = useRouteHeaderLeadingAction();
   const { openFileEntryWithSystem } = useOpenFileEntry();
-  const { isSharing, share } = useShareFile(file);
-  const isImage = fileEntryPreviewKind(file.entry) === 'image';
+  const { isSharing, share } = useShareFile(file.kind === 'managed' ? file : undefined);
+  const saveToLibrary = useSaveFileToLibrary(file);
 
   const menuItems: MenuItem[] = [
+    ...(saveToLibrary.canSave
+      ? [
+          {
+            disabled: saveToLibrary.isSaving,
+            id: 'save-to-library',
+            label: t('sharing.saveToLibrary'),
+            onPress: () => void saveToLibrary.save(),
+          },
+        ]
+      : []),
     ...items,
-    ...(!isImage
+    ...(file.kind === 'managed'
       ? [
           {
             disabled: isSharing,

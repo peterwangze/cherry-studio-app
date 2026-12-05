@@ -9,15 +9,20 @@ import { useOpenFileEntry } from '../useOpenFileEntry';
 const mockPush = jest.fn();
 const mockOpen = jest.fn();
 const mockToast = jest.fn();
-const mockPrepareFileExport = jest.fn();
+const mockPrepareSharedFile = jest.fn();
 let mockPathname = '/files';
 let mockParams: Record<string, string> = {};
-let mockPane: { isAvailable: boolean; openFile: jest.Mock } | null = null;
+let mockMasterDetail: {
+  isMasterDetail: boolean;
+  selectFile: jest.Mock;
+} | null = null;
 
-jest.mock('@/frontend/appShell/pane/state', () => ({ useFilePane: () => mockPane }));
+jest.mock('@/frontend/appShell/pane/state', () => ({
+  useLibraryMasterDetail: () => mockMasterDetail,
+}));
 
 jest.mock('@/frontend/appShell/fileExport', () => ({
-  prepareFileExport: (...args: unknown[]) => mockPrepareFileExport(...args),
+  prepareSharedFile: (...args: unknown[]) => mockPrepareSharedFile(...args),
   useExportWatermark: () => () => ({ kind: 'cherry', signature: { brandName: 'Cherry Studio' } }),
 }));
 
@@ -60,9 +65,9 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockPathname = '/files';
   mockParams = {};
-  mockPane = null;
+  mockMasterDetail = null;
   mockOpen.mockResolvedValue(undefined);
-  mockPrepareFileExport.mockImplementation(async ({ entry, uri }) => ({
+  mockPrepareSharedFile.mockImplementation(async ({ entry, uri }) => ({
     uri,
     filename: entry.filename,
     mediaType: entry.mediaType,
@@ -91,36 +96,36 @@ it.each([
   expect(mockOpen).not.toHaveBeenCalled();
 });
 
-it('opens a preview beside chat when the window has a file pane', () => {
-  mockPathname = '/';
-  mockPane = { isAvailable: true, openFile: jest.fn() };
+it('selects the entry in-place when inside wide Files Master-Detail', () => {
+  mockPathname = '/library';
+  mockMasterDetail = { isMasterDetail: true, selectFile: jest.fn() };
   act(() => renderer.update(<Probe />));
   let target: string | undefined;
   act(() => {
     target = actions.openFileEntry(file);
   });
   expect(target).toBe('pane');
-  expect(mockPane.openFile).toHaveBeenCalledWith({ entryId: entry.id });
+  expect(mockMasterDetail.selectFile).toHaveBeenCalledWith(entry.id);
   expect(mockPush).not.toHaveBeenCalled();
 });
 
-it('keeps opening the viewer page from a page above the chat', () => {
-  mockPathname = '/skills';
-  mockPane = { isAvailable: true, openFile: jest.fn() };
+it('pushes standalone file viewer when tapping chat attachments even on wide screens', () => {
+  mockPathname = '/';
+  mockMasterDetail = null;
   act(() => renderer.update(<Probe />));
   act(() => actions.openFileEntry(file));
-  expect(mockPane.openFile).not.toHaveBeenCalled();
   expect(mockPush).toHaveBeenCalledWith({
     pathname: '/files/[fileEntryId]',
     params: { fileEntryId: entry.id },
   });
 });
 
-it('keeps opening the viewer page when the pane has no room beside chat', () => {
-  mockPane = { isAvailable: false, openFile: jest.fn() };
+it('keeps opening the viewer page when Master-Detail is inactive on compact screens', () => {
+  mockPathname = '/library';
+  mockMasterDetail = { isMasterDetail: false, selectFile: jest.fn() };
   act(() => renderer.update(<Probe />));
   act(() => actions.openFileEntry(file));
-  expect(mockPane.openFile).not.toHaveBeenCalled();
+  expect(mockMasterDetail.selectFile).not.toHaveBeenCalled();
   expect(mockPush).toHaveBeenCalledTimes(1);
 });
 
@@ -193,13 +198,16 @@ it('opens the branded image copy externally while retaining the original for in-
     entry: FileEntrySchema.parse({ ...entry, filename: 'drawing.jpg', mediaType: 'image/jpeg' }),
     uri: 'file:///managed/drawing.jpg',
   };
-  mockPrepareFileExport.mockResolvedValueOnce({
+  mockPrepareSharedFile.mockResolvedValueOnce({
     uri: 'file:///cache/drawing.png',
     filename: 'drawing.png',
     mediaType: 'image/png',
     release() {},
   });
   await act(async () => actions.openFileEntryWithSystem(imageFile));
+  expect(mockPrepareSharedFile).toHaveBeenCalledWith(imageFile, {
+    watermark: { kind: 'cherry', signature: { brandName: 'Cherry Studio' } },
+  });
   expect(mockOpen).toHaveBeenCalledWith(
     expect.objectContaining({
       file: expect.objectContaining({
@@ -210,4 +218,40 @@ it('opens the branded image copy externally while retaining the original for in-
     }),
   );
   expect(imageFile.uri).toBe('file:///managed/drawing.jpg');
+});
+
+it('opens a temporary image through the cache without resolving its display id as a managed file', async () => {
+  const temporaryFile = {
+    kind: 'temporary' as const,
+    entry: {
+      id: entry.id,
+      filename: 'remote.jpg',
+      mediaType: 'image/jpeg',
+      provenance: 'unknown' as const,
+      size: 10,
+      updatedAt: 2,
+    },
+    uri: 'file:///cache/preview.jpg',
+  };
+  mockPrepareSharedFile.mockResolvedValueOnce({
+    uri: 'file:///cache/FileExports/remote.png',
+    filename: 'remote.png',
+    mediaType: 'image/png',
+  });
+
+  await act(async () => actions.openFileEntryWithSystem(temporaryFile));
+
+  const { entry: temporaryEntry, uri: temporaryUri } = temporaryFile;
+  expect(mockPrepareSharedFile).toHaveBeenCalledWith(
+    { entry: temporaryEntry, uri: temporaryUri },
+    {
+      watermark: { kind: 'cherry', signature: { brandName: 'Cherry Studio' } },
+    },
+  );
+  expect(mockOpen).toHaveBeenCalledWith(
+    expect.objectContaining({
+      file: expect.objectContaining({ uri: 'file:///cache/FileExports/remote.png' }),
+    }),
+  );
+  expect(mockToast).not.toHaveBeenCalled();
 });

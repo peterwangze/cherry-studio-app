@@ -2,6 +2,9 @@ import type { RuntimeTool, RuntimeWebTools } from '../types';
 
 /** The wire protocol of a provider's native web tools: request shape, metadata and replay. */
 export type PiWebDialect =
+  | 'deepseek-chat'
+  | 'deepseek-messages'
+  | 'deepseek-responses'
   | 'openai-responses'
   | 'openai-preview'
   | 'xai'
@@ -10,6 +13,7 @@ export type PiWebDialect =
   | 'google'
   | 'zhipu'
   | 'dashscope'
+  | 'dashscope-responses'
   | 'qwencloud'
   | 'openrouter'
   | 'perplexity';
@@ -31,6 +35,12 @@ export const PI_WEB_FAILURE_GROUP = 'web';
 
 function isPiWebTool(tool: RuntimeTool, capability: keyof PiWebToolRoutes): boolean {
   return tool.ref.source === 'builtin' && tool.ref.capabilityId === WEB_TOOL_NAMES[capability];
+}
+
+function requiresNativeSearchForFetch(dialect: PiWebDialect | undefined): boolean {
+  return (
+    dialect === 'qwen-anthropic' || dialect === 'dashscope' || dialect === 'dashscope-responses'
+  );
 }
 
 /** Native tools cannot bypass a per-call approval or the Host's capability deny-list. */
@@ -56,15 +66,21 @@ export function resolvePiWebToolRoutes(
       !isPiWebTool(tool, 'fetch'),
   );
   const server = {
-    search: !!native?.search && (!external.search || external.search.approval === 'auto'),
-    fetch: !!native?.fetch && (!external.fetch || external.fetch.approval === 'auto'),
+    search:
+      policy.modelTools !== 'disabled' &&
+      !!native?.search &&
+      (!external.search || external.search.approval === 'auto'),
+    fetch:
+      policy.modelTools !== 'disabled' &&
+      !!native?.fetch &&
+      (!external.fetch || external.fetch.approval === 'auto'),
   };
   if (!native?.functionToolMixing && otherFunctionTools) {
     server.search = false;
     server.fetch = false;
   }
   const select = (capability: keyof PiWebToolRoutes): WebToolRoute =>
-    policy.modelToolsPreferred
+    policy.modelTools === 'preferred'
       ? server[capability]
         ? 'server'
         : client[capability]
@@ -77,8 +93,8 @@ export function resolvePiWebToolRoutes(
           : 'none';
   let search = select('search');
   let fetch = select('fetch');
-  // Qwen's native fetch requires search in the same request, subject to the same approval.
-  if (native?.dialect === 'qwen-anthropic' && fetch === 'server') {
+  // These native fetch modes require search in the same request, subject to the same approval.
+  if (requiresNativeSearchForFetch(native?.dialect) && fetch === 'server') {
     if (server.search) search = 'server';
     else fetch = client.fetch ? 'client' : 'none';
   }
@@ -90,7 +106,7 @@ export function resolvePiWebToolRoutes(
     const serverCoverage = Number(server.search) + Number(server.fetch);
     const useServer =
       serverCoverage > clientCoverage ||
-      (serverCoverage === clientCoverage && policy.modelToolsPreferred);
+      (serverCoverage === clientCoverage && policy.modelTools === 'preferred');
     search = useServer ? (server.search ? 'server' : 'none') : client.search ? 'client' : 'none';
     fetch = useServer ? (server.fetch ? 'server' : 'none') : client.fetch ? 'client' : 'none';
   }
@@ -134,7 +150,7 @@ export function applyPiWebTools(
 ): unknown {
   const search = routes.search === 'server';
   // Credential fallback may narrow the preselected routes; never re-enable a forbidden search.
-  const fetch = routes.fetch === 'server' && (dialect !== 'qwen-anthropic' || search);
+  const fetch = routes.fetch === 'server' && (search || !requiresNativeSearchForFetch(dialect));
   if (!dialect || (!search && !fetch)) return payload;
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new Error('Pi produced an invalid provider request.');
@@ -145,8 +161,31 @@ export function applyPiWebTools(
     tools: [...(Array.isArray(body.tools) ? body.tools : []), ...tools],
   });
   switch (dialect) {
+    case 'deepseek-chat':
+    case 'deepseek-responses':
+    case 'deepseek-messages':
+      return withTools(
+        ...(search
+          ? [
+              {
+                type: 'deepseek_web_search',
+                ...(dialect === 'deepseek-messages' ? { name: 'deepseek_web_search' } : {}),
+              },
+            ]
+          : []),
+        ...(fetch
+          ? [
+              {
+                type: 'deepseek_read_url',
+                ...(dialect === 'deepseek-messages' ? { name: 'deepseek_read_url' } : {}),
+              },
+            ]
+          : []),
+      );
     case 'openai-responses':
       return search ? withTools({ type: 'web_search' }) : payload;
+    case 'dashscope-responses':
+      return withTools({ type: 'web_search' }, ...(fetch ? [{ type: 'web_extractor' }] : []));
     case 'openai-preview':
       return search ? withTools({ type: 'web_search_preview' }) : payload;
     case 'xai':
@@ -217,19 +256,19 @@ export function applyPiWebTools(
           })
         : payload;
     case 'dashscope':
-      return search
-        ? {
-            ...body,
-            enable_search: true,
-            search_options: {
-              enable_source: true,
-              // The newest Max and multimodal SKUs search only under the agent strategy.
-              ...(/qwen3-max|omni|qwen3-vl/.test(String(body.model))
-                ? { search_strategy: 'agent' }
-                : {}),
-            },
-          }
-        : payload;
+      return {
+        ...body,
+        enable_search: true,
+        // Chat enables the extractor through the search strategy; its tools are functions.
+        search_options: {
+          enable_source: true,
+          ...(fetch
+            ? { search_strategy: 'agent_max' }
+            : /qwen3-max|omni|qwen3-vl/.test(String(body.model))
+              ? { search_strategy: 'agent' }
+              : {}),
+        },
+      };
     case 'qwencloud':
       return search
         ? {
@@ -257,12 +296,28 @@ export function applyPiWebTools(
 export function isPiNativeWebActivity(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const event = value as Record<string, unknown>;
-  if (typeof event.type === 'string' && /^response\.(?:web|x)_search_call\./.test(event.type))
+  const choice = (Array.isArray(event.choices) ? event.choices[0] : undefined) as
+    | {
+        server_tool_event?: { type?: string };
+        delta?: { server_tool_calls?: unknown[] };
+      }
+    | undefined;
+  if (
+    choice?.server_tool_event?.type === 'call_started' ||
+    choice?.server_tool_event?.type === 'call_completed' ||
+    choice?.delta?.server_tool_calls?.length
+  )
+    return true;
+  if (
+    typeof event.type === 'string' &&
+    /^response\.(?:web_search|x_search|web_extractor)_call\./.test(event.type)
+  )
     return true;
   const item = (event.item ?? event.content_block) as { type?: string } | undefined;
   if (
     item?.type === 'web_search_call' ||
     item?.type === 'x_search_call' ||
+    item?.type === 'web_extractor_call' ||
     item?.type === 'server_tool_use' ||
     item?.type === 'web_search_tool_result' ||
     item?.type === 'web_fetch_tool_result'

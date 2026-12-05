@@ -2,7 +2,7 @@ import { openFilePreview, useToast } from '@cherrystudio/ui/components';
 import { useLocalSearchParams, usePathname, useRouter } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 
-import { prepareFileExport, useExportWatermark } from '@/frontend/appShell/fileExport';
+import { prepareSharedFile, useExportWatermark } from '@/frontend/appShell/fileExport';
 import {
   finishImagePreviewEditRequest,
   useImagePreviewEditRequest,
@@ -15,9 +15,9 @@ import {
   type ChatRouteParamsInput,
   type ChatTarget,
 } from '@/frontend/appShell/navigation/chat';
-import { useFilePane } from '@/frontend/appShell/pane/state';
+import { useLibraryMasterDetail } from '@/frontend/appShell/pane/state';
 import { getSingleRouteParam } from '@/frontend/utils/routeParams';
-import type { ResolvedFile } from '@/shared/contracts/file';
+import type { FilePreviewSource, ResolvedFile } from '@/shared/contracts/file';
 import type { FileExportOptions } from '@/shared/contracts/fileExport';
 import { canEditFileImage } from '@/shared/contracts/fileImageEdit';
 import { loggerService } from '@/shared/core/logger/LoggerService';
@@ -42,11 +42,11 @@ export function useOpenFileEntry(options: FileExportOptions = {}) {
   const { toast } = useToast();
   const createWatermark = useExportWatermark(options.watermark);
   const requestImageEdit = useImagePreviewEditRequest();
-  const pane = useFilePane();
+  const masterDetail = useLibraryMasterDetail();
 
-  const openFileEntryWithSystem = async ({ entry, uri }: ResolvedFile) => {
+  const openFileEntryWithSystem = async ({ entry, uri }: FilePreviewSource) => {
     try {
-      const exported = await prepareFileExport({ entry, uri }, createWatermark());
+      const exported = await prepareSharedFile({ entry, uri }, { watermark: createWatermark() });
       // The recipient may read after the chooser closes; the OS owns this cache copy's lifetime.
       await openFilePreview({
         file: toFilePreviewFile(
@@ -80,10 +80,10 @@ export function useOpenFileEntry(options: FileExportOptions = {}) {
       replaceImage && canEditFileImage(file.entry.mediaType)
         ? requestImageEdit(file.entry.id, replaceImage)
         : undefined;
-    // Beside chat, a file opens in the pane instead of covering the conversation. Pages above the
-    // chat share its drawer but not its pane, so they keep opening files on their own page.
-    if (pane?.isAvailable && pathname === '/') {
-      pane.openFile({ entryId: file.entry.id, imageEditRequestId });
+    // In wide Files Master-Detail, tapping an entry updates the live right preview pane.
+    // Chat attachments and compact libraries always push the standalone file viewer route.
+    if (masterDetail?.isMasterDetail) {
+      masterDetail.selectFile(file.entry.id);
       return 'pane';
     }
     const sourceChat = resolveSourceChat(pathname, params);

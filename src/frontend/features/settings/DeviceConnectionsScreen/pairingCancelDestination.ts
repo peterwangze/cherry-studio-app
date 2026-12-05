@@ -1,15 +1,17 @@
 import type { Href } from 'expo-router';
 
-import type { FirstUseSetupIntent } from '@/frontend/appShell/navigation';
+export type DeviceConnectionsBaseRoute = '/devices' | '/settings/device-connections';
 
-/** Leaving scan or pairing returns to setup, the connection being re-paired, or the list. */
+/** A cold pairing entry without back history falls back to its connection or the list. */
 export function pairingCancelDestination(
-  setupIntent: FirstUseSetupIntent | undefined,
   connectionId: string | undefined,
+  baseRoute: DeviceConnectionsBaseRoute = '/settings/device-connections',
 ): Href {
-  if (setupIntent === 'chat') return '/onboarding';
   if (connectionId) {
-    return { pathname: '/settings/device-connections/[connectionId]', params: { connectionId } };
+    return {
+      pathname: `${baseRoute}/[connectionId]` as '/devices/[connectionId]',
+      params: { connectionId },
+    };
   }
-  return '/settings/device-connections';
+  return baseRoute;
 }

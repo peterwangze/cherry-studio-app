@@ -2,6 +2,7 @@ import type {
   FileAttachmentContent,
   FileAttachmentReport,
 } from '@/shared/contracts/fileAttachment';
+import type { ModelWebToolsPreference } from '@/shared/data/preference';
 /**
  * Agent Runtime contract types.
  *
@@ -22,7 +23,7 @@ import type {
   AiUsagePricingSnapshot,
   ServingCredentialReceipt,
 } from '@/shared/data/types/aiUsageRecord';
-import type { Currency } from '@/shared/data/types/model';
+import type { Currency, UniqueModelId } from '@/shared/data/types/model';
 
 import type { TraceSpan } from '../../observability';
 
@@ -49,7 +50,7 @@ export type RuntimeDescriptor = {
 };
 
 export interface AgentRuntime {
-  /** Persistent production sessions; short-lived open() remains for isolated model probes. */
+  /** Persistent production sessions; open() isolates checks with explicitly supplied read tools. */
   readonly conversations?: import('./durableTypes').DurableAgentRuntime;
   readonly descriptor: RuntimeDescriptor;
   preflightModel(model: RuntimeModel): Promise<RuntimeModelPreflight>;
@@ -114,14 +115,15 @@ export type RuntimeOptions = {
     | 'medium'
     | 'high'
     | 'xhigh'
-    | 'max';
+    | 'max'
+    | 'ultra';
   maxOutputTokens?: number;
   temperature?: number;
 };
 
 /** Host-authorized web access and local configuration, frozen for one turn. */
 export type RuntimeWebTools = {
-  modelToolsPreferred: boolean;
+  modelTools: ModelWebToolsPreference;
   clientSearchAvailable: boolean;
   clientFetchAvailable: boolean;
 };
@@ -174,6 +176,8 @@ export type RuntimeToolResult = {
 };
 
 export type RuntimeTextAttachmentPart = {
+  /** Managed source revision, used to reject an edited source before a provider upload. */
+  revision?: number;
   fileEntryId: string;
   type: 'text-attachment';
   mediaType: string;
@@ -214,7 +218,8 @@ export type RuntimeInputPart =
   | RuntimeImagePart;
 
 export type RuntimeMessagePart =
-  | { type: 'text' | 'reasoning'; text: string }
+  | { type: 'text'; text: string }
+  | { type: 'reasoning'; text: string; sourceModelId?: UniqueModelId }
   | RuntimeTextAttachmentPart
   | RuntimeDocumentAttachmentPart
   | RuntimeImagePart
@@ -280,6 +285,8 @@ export type RuntimeToolCall = {
   turnId: string;
   /** The Runtime's executor for a capability the Host only describes, such as Code Mode. */
   run?(): Promise<RuntimeToolResult>;
+  /** Validated answer supplied when resuming a parked question capability. */
+  answer?: RuntimeJsonValue;
 };
 
 export type RuntimeTool = {
@@ -292,7 +299,13 @@ export type RuntimeTool = {
   outputSchema?: RuntimeJsonValue;
   /** Opt-in text fields to preview while input is incomplete; never executable input. */
   inputPreview?: { textField: string; nameField?: string };
+  /** Settings advertised by a tool that must still match when the execution is restored. */
+  executionSettingsKey?: string;
   approval: 'auto' | 'ask' | 'deny';
+  /** Escalate an auto-approved tool to a user decision for this exact input. */
+  requiresApproval?: (input: RuntimeJsonValue) => boolean;
+  /** Include backend-bound execution context in the human approval payload. */
+  approvalInput?: (input: RuntimeJsonValue) => RuntimeJsonValue;
   /**
    * `read` for application-owned tools known not to change anything outside the
    * conversation, or a remote MCP tool its server annotates as read-only. `write`
@@ -310,6 +323,8 @@ export type RuntimeTool = {
   requiredInstructions?: { key: string; refusal: string };
   /** Low-frequency tools are found through tool_search instead of sent with every request. */
   deferred?: boolean;
+  /** Normalize and validate question arguments before parking; owned by the capability. */
+  parseQuestion?: (input: RuntimeJsonValue) => RuntimeJsonValue;
   execute(call: RuntimeToolCall): Promise<RuntimeToolResult>;
 };
 
@@ -324,6 +339,8 @@ export type RuntimeExecutionRequest = {
   resume?: RuntimeMessagePart[];
   /** Probe-only credential override. Never persist it or include it in traces or output events. */
   apiKeyOverride?: string;
+  /** Isolated-run budgets, enforced before dispatch/validation; rejected tool calls count too. */
+  limits?: { modelCalls: number; toolCalls: number };
   turnId: string;
   /**
    * Host-owned conversation identity. Providers that key requests on the conversation
@@ -457,6 +474,8 @@ export type RuntimeErrorContext = {
   finishReason?: string;
   responseBody?: string;
 };
+
+export const RUNTIME_EXECUTION_LIMIT_CODE = 'RUNTIME_EXECUTION_LIMIT';
 
 export type RuntimeError = {
   code: string;

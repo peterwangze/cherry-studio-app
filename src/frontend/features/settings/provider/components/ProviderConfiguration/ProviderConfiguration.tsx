@@ -1,9 +1,20 @@
-import { Spinner } from '@cherrystudio/ui/components';
-import type { ReactNode } from 'react';
+import {
+  ScrollInteractionBoundary,
+  Sortable,
+  Spinner,
+  useSortableScrollController,
+} from '@cherrystudio/ui/components';
+import { type ReactNode, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { StyleSheet, View } from 'react-native';
-import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+import {
+  KeyboardAwareScrollView,
+  type KeyboardAwareScrollViewRef,
+} from 'react-native-keyboard-controller';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { PolicyEditable, PolicyGroup } from '@/frontend/components/Policy';
+import type { ProviderConfigurationValue } from '@/frontend/types/providerConfiguration';
 import { keyboardBottomOffset } from '@/frontend/utils/constants';
 
 import { ProviderAccountSection } from './components/ProviderAccountSection';
@@ -12,7 +23,6 @@ import { ProviderApiKeysSection } from './components/ProviderApiKeysSection';
 import { ProviderConnectionTestSection } from './components/ProviderConnectionTestSection';
 import { ProviderIdentitySection } from './components/ProviderIdentitySection';
 import { ProviderVertexAuthSection } from './components/ProviderVertexAuthSection';
-import type { ProviderConfigurationValue } from './types';
 import { isVertexAuthConfigured } from './utils/providerVertexAuth';
 
 /**
@@ -37,71 +47,126 @@ export function ProviderConfiguration({
   value: ProviderConfigurationValue | undefined;
 }) {
   const { t } = useTranslation();
+  const insets = useSafeAreaInsets();
+  const scroll = useSortableScrollController<KeyboardAwareScrollViewRef>();
+  const contentContainerStyle = useMemo(
+    () => (bottomAction ? styles.content : [styles.content, { paddingBottom: insets.bottom }]),
+    [bottomAction, insets.bottom],
+  );
 
   return (
     <View className="flex-1" testID={testID}>
-      <KeyboardAwareScrollView
-        alwaysBounceVertical={false}
-        bottomOffset={keyboardBottomOffset}
-        contentContainerStyle={styles.content}
-        contentInsetAdjustmentBehavior="automatic"
-        disableScrollOnKeyboardHide
-        keyboardDismissMode="on-drag"
-        keyboardShouldPersistTaps="handled"
-        mode="layout"
-        showsVerticalScrollIndicator={false}
-        style={styles.screen}
-      >
-        {header}
-        {value ? (
-          <View className="gap-6 px-4 pt-3 pb-8">
-            <ProviderIdentitySection value={value} />
-            {value.account ? (
-              <ProviderAccountSection
-                account={value.account}
-                providerId={value.providerId}
-                providerName={value.name}
-              />
-            ) : null}
-            {value.apiKeys ? (
-              <ProviderApiKeysSection apiKeys={value.apiKeys} value={value} />
-            ) : null}
-            {value.vertexAuth ? (
-              <ProviderVertexAuthSection auth={value.vertexAuth} disabled={value.isBusy} />
-            ) : null}
-            {value.models && (value.apiKeys || value.account?.signedIn || value.vertexAuth) ? (
-              <ProviderConnectionTestSection
-                key={`${value.providerId}:${value.connectionKey ?? ''}`}
-                credentials={
-                  value.vertexAuth
-                    ? {
-                        kind: 'service-account',
-                        ready: isVertexAuthConfigured(value.vertexAuth.config),
-                      }
-                    : value.account?.signedIn
-                      ? { kind: 'account' }
-                      : {
-                          kind: 'api-key',
-                          keys: value.apiKeys ?? [],
-                          optional: value.provider?.authOptional ?? false,
-                        }
-                }
-                disabled={value.isBusy}
-                models={value.models}
-                providerId={value.providerId}
-              />
-            ) : null}
-            <ProviderAddressSection value={value} />
-            {footer}
-          </View>
-        ) : (
-          <View className="items-center py-10">
-            <Spinner accessibilityLabel={t('settings.provider.loading')} />
-          </View>
+      <Sortable.Root scrollController={scroll.controller}>
+        {({ isDragging }) => (
+          <ScrollInteractionBoundary>
+            {(scrollHandlers) => (
+              <KeyboardAwareScrollView
+                {...scrollHandlers}
+                alwaysBounceVertical={false}
+                bottomOffset={keyboardBottomOffset}
+                contentContainerStyle={contentContainerStyle}
+                contentInsetAdjustmentBehavior="automatic"
+                disableScrollOnKeyboardHide
+                keyboardDismissMode="on-drag"
+                keyboardShouldPersistTaps="handled"
+                mode="layout"
+                onScroll={scroll.onScroll}
+                ref={scroll.setRef}
+                scrollEnabled={!isDragging}
+                showsVerticalScrollIndicator={false}
+                style={styles.screen}
+              >
+                {header}
+                {value ? (
+                  <View className="gap-6 px-4 pt-3 pb-8">
+                    <ProviderSections footer={footer} value={value} />
+                  </View>
+                ) : (
+                  <View className="items-center py-10">
+                    <Spinner accessibilityLabel={t('settings.provider.loading')} />
+                  </View>
+                )}
+              </KeyboardAwareScrollView>
+            )}
+          </ScrollInteractionBoundary>
         )}
-      </KeyboardAwareScrollView>
+      </Sortable.Root>
       {bottomAction}
     </View>
+  );
+}
+
+/**
+ * The sections in their fixed order. An organization's provider gathers what it owns, the keys and
+ * addresses, into one locked group; checking the connection stays outside because it changes
+ * nothing.
+ */
+function ProviderSections({
+  footer,
+  value,
+}: {
+  footer?: ReactNode;
+  value: ProviderConfigurationValue;
+}) {
+  const identity = <ProviderIdentitySection value={value} />;
+  const apiKeys = value.apiKeys ? (
+    <ProviderApiKeysSection apiKeys={value.apiKeys} value={value} />
+  ) : null;
+  const vertexAuth = value.vertexAuth ? (
+    <ProviderVertexAuthSection auth={value.vertexAuth} disabled={value.isBusy} />
+  ) : null;
+  const address = <ProviderAddressSection value={value} />;
+  const connectionTest =
+    value.models && (value.apiKeys || value.account?.signedIn || value.vertexAuth) ? (
+      <ProviderConnectionTestSection
+        key={`${value.providerId}:${value.connectionKey ?? ''}`}
+        credentials={
+          value.vertexAuth
+            ? { kind: 'service-account', ready: isVertexAuthConfigured(value.vertexAuth.config) }
+            : value.account?.signedIn
+              ? { kind: 'account' }
+              : {
+                  kind: 'api-key',
+                  keys: value.apiKeys ?? [],
+                  optional: value.provider?.authOptional ?? false,
+                }
+        }
+        disabled={value.isBusy}
+        models={value.models}
+        providerId={value.providerId}
+      />
+    ) : null;
+
+  return (
+    <PolicyEditable
+      fallback={
+        <>
+          {identity}
+          <PolicyGroup>
+            {apiKeys}
+            {vertexAuth}
+            {address}
+          </PolicyGroup>
+          {connectionTest}
+          {footer}
+        </>
+      }
+      field="provider"
+    >
+      {identity}
+      {value.account ? (
+        <ProviderAccountSection
+          account={value.account}
+          providerId={value.providerId}
+          providerName={value.name}
+        />
+      ) : null}
+      {apiKeys}
+      {vertexAuth}
+      {connectionTest}
+      {address}
+      {footer}
+    </PolicyEditable>
   );
 }
 

@@ -1,10 +1,17 @@
 import { ENDPOINT_TYPE } from '@cherrystudio/provider-registry';
-import type { Api, AssistantMessage, AssistantMessageEvent, Model } from '@earendil-works/pi-ai';
+import type {
+  Api,
+  AssistantMessage,
+  AssistantMessageEvent,
+  FetchFunction,
+  Model,
+} from '@earendil-works/pi-ai';
 import {
   stream as streamAnthropic,
   streamSimple as streamSimpleAnthropic,
 } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { stream as streamAzure } from '@earendil-works/pi-ai/api/azure-openai-responses';
+import { streamSimple as streamSimpleGoogle } from '@earendil-works/pi-ai/api/google-generative-ai';
 import {
   stream as streamCodex,
   streamSimple as streamSimpleCodex,
@@ -24,6 +31,7 @@ import { normalizeContext } from '@earendil-works/pi-ai/utils/transcript';
 import { bindPiStream, resolvePiApiAdapter } from '../piApiAdapters';
 import { withPiApiKeyFallback } from '../piApiKeyFallback';
 import { piModelTerminalErrorAttributes } from '../piModelDiagnostics';
+import { readPiTerminalError } from '../piModelError';
 import type { PiStreamFn as StreamFn } from '../piModelTypes';
 import { emptyAssistantMessage, providerErrorEvent } from '../piStreamEvents';
 
@@ -141,6 +149,56 @@ const success: StreamFn = (model) => {
 };
 
 describe('Pi provider stream errors', () => {
+  // Synthetic 503 JSON fixtures, not captured upstream responses.
+  test.each([
+    {
+      error: {
+        err_code: -10003,
+        message: 'Parameter error. Please check your request parameters.',
+      },
+      providerCode: '-10003',
+      sourceCode: 'provider_error',
+    },
+    {
+      error: { type: 'api_error', err_code: -10003, message: 'Parameter error.' },
+      providerCode: '-10003',
+      sourceCode: 'api_error',
+    },
+    {
+      error: { param: 'model', message: 'Upstream unavailable' },
+      providerCode: undefined,
+      sourceCode: 'provider_error',
+    },
+  ])(
+    'keeps the Anthropic HTTP 503 body and classification for $error',
+    async ({ error, providerCode, sourceCode }) => {
+      const body = JSON.stringify({ error });
+      const result = await streamSimpleAnthropic(
+        model('anthropic-messages') as Model<'anthropic-messages'>,
+        normalizeContext({ messages: [{ role: 'user', content: 'Hello', timestamp: 1 }] }),
+        {
+          apiKey: 'fixture',
+          maxRetries: 0,
+          fetch: async () =>
+            new Response(body, {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }),
+        },
+      ).result();
+
+      const terminalError = readPiTerminalError(result);
+      expect(terminalError?.context?.responseBody).toBe(body);
+      expect(terminalError?.code).toBe(sourceCode);
+      const attributes = piModelTerminalErrorAttributes(result);
+      expect(attributes).toMatchObject({
+        'http.status_code': 503,
+        'error.category': 'provider_unavailable',
+      });
+      expect(attributes['error.provider.code']).toBe(providerCode);
+    },
+  );
+
   test.each([
     { message: '网络连接已中断', retryable: true, expected: true },
     { message: '503 service unavailable', retryable: false, expected: false },
@@ -180,6 +238,12 @@ describe('Pi provider stream errors', () => {
 
   test.each([
     {
+      endpointType: ENDPOINT_TYPE.GOOGLE_GENERATE_CONTENT,
+      adapterFamily: undefined,
+      streamSimple: streamSimpleGoogle,
+      message: '网络连接已中断。',
+    },
+    {
       endpointType: ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
       adapterFamily: undefined,
       streamSimple: streamSimpleCompletions,
@@ -212,6 +276,7 @@ describe('Pi provider stream errors', () => {
         .spyOn(adapter, 'loadStreamSimple')
         .mockResolvedValue(streamSimple as unknown as StreamFn);
       const stream = await bindPiStream(adapter, {
+        shouldStream: true,
         apiKey: adapter.api === 'openai-codex-responses' ? CODEX_API_KEY : 'test-key',
         // The native layer reports the drop as an OS-localized message without status or code.
         fetch: async () =>
@@ -245,6 +310,12 @@ describe('Pi provider stream errors', () => {
 
   test.each([
     {
+      name: 'Gemini',
+      endpointType: ENDPOINT_TYPE.GOOGLE_GENERATE_CONTENT,
+      adapterFamily: undefined,
+      streamSimple: streamSimpleGoogle,
+    },
+    {
       name: 'OpenAI Chat',
       endpointType: ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
       adapterFamily: undefined,
@@ -276,6 +347,7 @@ describe('Pi provider stream errors', () => {
         .spyOn(adapter, 'loadStreamSimple')
         .mockResolvedValue(streamSimple as unknown as StreamFn);
       const stream = await bindPiStream(adapter, {
+        shouldStream: true,
         apiKey: adapter.api === 'openai-codex-responses' ? CODEX_API_KEY : 'test-key',
         // The native layer rejects with an OS-localized message without status or code.
         fetch: async () => {
@@ -312,6 +384,7 @@ describe('Pi provider stream errors', () => {
       .mockResolvedValue(streamSimpleCodex as unknown as StreamFn);
     const controller = new AbortController();
     const stream = await bindPiStream(adapter, {
+      shouldStream: true,
       apiKey: CODEX_API_KEY,
       fetch: async () => {
         controller.abort();
@@ -447,5 +520,201 @@ describe('Pi provider stream errors', () => {
     expect(fallback).toHaveBeenCalledTimes(1);
     expect(events.map((event) => event.type)).toEqual(['start', 'done']);
     expect((await stream.result()).content).toEqual([{ type: 'text', text: 'Recovered' }]);
+  });
+});
+
+describe('Gemini injected transport', () => {
+  const context = normalizeContext({
+    messages: [{ role: 'user', content: 'Hello', timestamp: 1 }],
+  });
+  const googleModel = model('google-generative-ai');
+  const bind = (fetch: FetchFunction) =>
+    bindPiStream(
+      {
+        ...resolvePiApiAdapter(ENDPOINT_TYPE.GOOGLE_GENERATE_CONTENT),
+        loadStreamSimple: async () => streamSimpleGoogle as unknown as StreamFn,
+      },
+      {
+        shouldStream: true,
+        apiKey: 'test-key',
+        fetch,
+        headers: {},
+        maxRetries: 0,
+        maxTokens: 256,
+      },
+    );
+
+  test('keeps concurrent Gemini clients on their own fetch without touching global fetch', async () => {
+    const globalFetch = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected global fetch'));
+    try {
+      const streams = await Promise.all(
+        ['first', 'second'].map(async (label) => {
+          const stream = await bind(
+            async () =>
+              new Response(
+                sse(undefined, {
+                  candidates: [
+                    { content: { role: 'model', parts: [{ text: label }] }, finishReason: 'STOP' },
+                  ],
+                }),
+                { headers: { 'Content-Type': 'text/event-stream' } },
+              ),
+          );
+          return (await stream(googleModel, context, {})).result();
+        }),
+      );
+      expect(streams.map((result) => result.content)).toEqual([
+        [{ type: 'text', text: 'first' }],
+        [{ type: 'text', text: 'second' }],
+      ]);
+      expect(streams.map((result) => result.stopReason)).toEqual(['stop', 'stop']);
+      expect(globalFetch).not.toHaveBeenCalled();
+    } finally {
+      globalFetch.mockRestore();
+    }
+  });
+
+  test('forwards cancellation during body reading without making it retryable', async () => {
+    const controller = new AbortController();
+    let requestSignal: AbortSignal | null | undefined;
+    const fetch = jest.fn(async (_input: unknown, init?: RequestInit) => {
+      requestSignal = init?.signal;
+      return new Response(
+        new ReadableStream({
+          start: (body) => body.enqueue(new TextEncoder().encode(': ping\n\n')),
+          pull: (body) => {
+            controller.abort();
+            body.error(new Error('操作已取消。'));
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    });
+    const stream = await bind(fetch);
+    const result = await (
+      await stream(googleModel, context, { signal: controller.signal })
+    ).result();
+    expect(result.stopReason).toBe('aborted');
+    expect(requestSignal?.aborted).toBe(true);
+    expect(isRetryableAssistantError(result)).toBe(false);
+    expect(result.diagnostics?.at(-1)?.error?.code).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { finishReason: 'SAFETY', category: 'content_filter' },
+    { finishReason: 'MALFORMED_FUNCTION_CALL', category: 'unknown' },
+    { finishReason: 'UNEXPECTED_TOOL_CALL', category: 'unknown' },
+  ])(
+    'retains the provider terminal reason $finishReason with category $category',
+    async ({ finishReason, category }) => {
+      const stream = await bind(
+        async () =>
+          new Response(
+            sse(undefined, {
+              candidates: [{ finishReason }],
+            }),
+            { headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      );
+      const result = await (await stream(googleModel, context, {})).result();
+      expect(result).toMatchObject({ stopReason: 'error', rawStopReason: finishReason });
+      expect(piModelTerminalErrorAttributes(result)).toMatchObject({
+        'error.category': category,
+        'error.retryable': false,
+      });
+    },
+  );
+
+  test('extracts rejected parameter from plain-text OpenAI Responses HTTP 400 errors', async () => {
+    const responsesModel = { ...model('openai-responses'), provider: 'openai' };
+    const source = streamSimpleResponses(
+      responsesModel as Model<'openai-responses'>,
+      normalizeContext({ messages: [{ role: 'user', content: 'Hello', timestamp: 1 }] }),
+      {
+        apiKey: 'test-key',
+        maxRetries: 0,
+        fetch: async () =>
+          new Response("Unsupported parameter: 'max_output_tokens' is not supported", {
+            status: 400,
+            headers: { 'content-type': 'text/plain' },
+          }),
+      },
+    );
+    const result = await source.result();
+    expect(result.stopReason).toBe('error');
+    expect(piModelTerminalErrorAttributes(result)).toMatchObject({
+      'http.status_code': 400,
+      'error.provider.param': 'max_output_tokens',
+      'error.category': 'invalid_input',
+    });
+  });
+
+  test('extracts structured Gemini error metadata from message-only JSON errors', async () => {
+    const rejectedStream = await bind(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: "Unsupported parameter: 'maxOutputTokens'",
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const rejected = await (await rejectedStream(googleModel, context, {})).result();
+    expect(rejected.stopReason).toBe('error');
+    expect(piModelTerminalErrorAttributes(rejected)).toMatchObject({
+      'http.status_code': 400,
+      'error.provider.code': '400',
+      'error.provider.type': 'INVALID_ARGUMENT',
+      'error.provider.param': 'maxOutputTokens',
+      'error.category': 'invalid_input',
+    });
+
+    const privateStream = await bind(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'private prompt violation',
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const withPrivateText = await (await privateStream(googleModel, context, {})).result();
+    const attributes = piModelTerminalErrorAttributes(withPrivateText);
+    expect(attributes).toMatchObject({
+      'http.status_code': 400,
+      'error.provider.code': '400',
+      'error.provider.type': 'INVALID_ARGUMENT',
+    });
+    expect(JSON.stringify(attributes)).not.toMatch(/private|prompt/);
+  });
+
+  test('keeps an early end without a finish reason distinct from a provider rejection', async () => {
+    const stream = await bind(
+      async () =>
+        new Response(
+          sse(undefined, {
+            candidates: [{ content: { role: 'model', parts: [{ text: 'Partial' }] } }],
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+    );
+    const result = await (await stream(googleModel, context, {})).result();
+    expect(result.stopReason).toBe('error');
+    expect(result.rawStopReason).toBeUndefined();
+    expect(result.errorMessage).toContain('without a finish reason');
+    expect(piModelTerminalErrorAttributes(result)['error.category']).toBe('unknown');
+    // Pi already retries incomplete streams; an absent provider reason must not disable that.
+    expect(isRetryableAssistantError(result)).toBe(true);
   });
 });

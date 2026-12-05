@@ -71,10 +71,10 @@ export function LogoDrawAnimation({
   onFinish,
   ref,
 }: LogoDrawAnimationProps) {
-  const internalProgress = useSharedValue(0);
+  const internalProgress = useSharedValue(autoPlay ? 0 : 1);
   const controlled = progress !== undefined;
   const master = progress ?? internalProgress;
-  const [finished, setFinished] = useState(false);
+  const [finished, setFinished] = useState(!controlled && !autoPlay);
 
   const handleSettle = useCallback(() => {
     // Controlled progress can scrub back below 1, so the unmasked fast path
@@ -85,7 +85,7 @@ export function LogoDrawAnimation({
     onFinish?.();
   }, [controlled, onFinish]);
 
-  const { play, finish } = useLogoDrawProgress({
+  const { play, finish, attachCanvas } = useLogoDrawProgress({
     progress: master,
     controlled,
     autoPlay,
@@ -148,7 +148,7 @@ export function LogoDrawAnimation({
   ];
 
   return (
-    <Canvas pointerEvents="none" style={{ height, width }}>
+    <Canvas ref={attachCanvas} pointerEvents="none" style={{ height, width }}>
       <Group transform={fitTransform}>
         {finished ? (
           <>

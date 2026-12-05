@@ -1,10 +1,19 @@
 import { createRef, type Ref, useImperativeHandle } from 'react';
+import { Keyboard } from 'react-native';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import type { OperationOutcome } from '@/frontend/appShell/conversation';
 import { localConversationFailure } from '@/frontend/appShell/conversation/local/localConversationFailure';
 import { AgentProtocolError, type AgentErrorView } from '@/shared/contracts/agent';
+import {
+  DEFAULT_ASSISTANT_MESSAGE_TOOLBAR_CONFIG,
+  type AssistantMessageToolbarConfig,
+} from '@/shared/data/types/assistantMessageToolbar';
 
+import {
+  ChatShareSelectionStoreContext,
+  createChatShareSelectionStore,
+} from '../../../../share/chatShareSelection';
 import {
   AssistantMessageActionsProvider,
   ChatMessageActionsProvider,
@@ -13,8 +22,14 @@ import {
 } from '../AssistantMessageActionsProvider';
 
 let mockRetryOutcome: OperationOutcome<void>;
+let mockEditOutcome: OperationOutcome<void>;
+let mockQuestionEnabled = true;
+let mockAnswerEnabled = true;
 const mockSetStringAsync = jest.fn(async (_text: string): Promise<void> => undefined);
 const mockRetryMessage = jest.fn(async (_input: unknown): Promise<void> => undefined);
+const mockEditMessage = jest.fn(async (_input: unknown): Promise<void> => undefined);
+const mockBeginEdit = jest.fn();
+const mockEndEdit = jest.fn();
 const mockForkSession = jest.fn(async (_input: unknown): Promise<void> => undefined);
 const mockDeleteTurn = jest.fn(async (_input: unknown): Promise<void> => undefined);
 /** Captures the confirm request so a test can accept it the way a user would. */
@@ -24,13 +39,9 @@ const mockShare = jest.fn();
 jest.mock('../../translation/MessageTranslationProvider', () => ({
   useMessageTranslationStore: () => null,
 }));
-let mockFocusEffect: (() => void) | undefined;
 jest.mock('expo-router', () => ({
+  useLocalSearchParams: () => ({}),
   router: { push: jest.fn(), replace: jest.fn() },
-  useFocusEffect: (effect: () => void) => {
-    mockFocusEffect = effect;
-    effect();
-  },
 }));
 const mockLoggerError = jest.fn();
 let mockSourceTitle: string | undefined;
@@ -55,6 +66,9 @@ const mockAlert = {
 };
 const mockToast = { toast: { show: (input: unknown) => mockToastShow(input) } };
 jest.mock('@/frontend/components/ModelPicker', () => ({ ModelPickerDrawer: () => null }));
+jest.mock('../../../../context/ChatEditingProvider', () => ({
+  useChatEditing: () => ({ editing: null, beginEdit: mockBeginEdit, endEdit: mockEndEdit }),
+}));
 
 jest.mock('@cherrystudio/ui/components', () => ({
   useAlert: () => mockAlert,
@@ -91,12 +105,19 @@ function ContextProbe({ ref }: { ref: Ref<ContextProbeHandle> }) {
 
 const sessionRef = { source: { kind: 'local' as const }, sessionId: 'session-1' };
 
-function ProviderHarness({ probeRef }: { probeRef: Ref<ContextProbeHandle> }) {
+function ProviderHarness({
+  probeRef,
+  isSubmitting = false,
+}: {
+  probeRef: Ref<ContextProbeHandle>;
+  isSubmitting?: boolean;
+}) {
   return (
     <AssistantMessageActionsProvider
       isAssistantToolbarEnabled
       onShare={mockShare}
       snapshot={{
+        isSubmitting,
         title: mockSourceTitle ?? '',
         freshness: { state: 'current' },
         liveMessages: [],
@@ -104,6 +125,31 @@ function ProviderHarness({ probeRef }: { probeRef: Ref<ContextProbeHandle> }) {
         executions: [],
       }}
       messages={[
+        {
+          key: 'user-1',
+          state: 'success',
+          completeness: 'complete',
+          display: {
+            id: 'user-1',
+            role: 'user',
+            status: 'success',
+            turnId: 'turn-1',
+            data: {
+              parts: [{ type: 'text', text: 'Question' }],
+            },
+          },
+          actions: {
+            editQuestion: {
+              availability: mockQuestionEnabled
+                ? { state: 'enabled' }
+                : { state: 'disabled', reason: 'busy' },
+              execute: async ({ text }) => {
+                await mockEditMessage({ messageId: 'user-1', text });
+                return mockEditOutcome;
+              },
+            },
+          },
+        },
         {
           key: 'assistant-1',
           state: 'success',
@@ -116,6 +162,11 @@ function ProviderHarness({ probeRef }: { probeRef: Ref<ContextProbeHandle> }) {
             data: {},
           },
           actions: {
+            editAnswer: {
+              availability: mockAnswerEnabled
+                ? { state: 'enabled' }
+                : { state: 'disabled', reason: 'busy' },
+            },
             retry: { availability: { state: 'enabled' }, execute: async () => mockRetryOutcome },
             remove: {
               availability: { state: 'enabled' },
@@ -150,9 +201,14 @@ describe('AssistantMessageActionsProvider', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockToolbarConfig = DEFAULT_ASSISTANT_MESSAGE_TOOLBAR_CONFIG;
+    mockSetToolbarConfig.mockResolvedValue(undefined);
     jest.useFakeTimers();
     mockSourceTitle = 'Arithmetic drills';
+    mockQuestionEnabled = true;
+    mockAnswerEnabled = true;
     mockRetryOutcome = { state: 'applied', value: undefined };
+    mockEditOutcome = { state: 'applied', value: undefined };
     probeRef = createRef<ContextProbeHandle>();
   });
 
@@ -167,13 +223,80 @@ describe('AssistantMessageActionsProvider', () => {
     });
   }
 
-  function startCopy(messageId: string, text: string) {
-    act(() => probeRef.current?.actions.copyAssistantMessage({ messageId, text }));
+  test('reads toolbar preferences once per provider and shares normalized state', () => {
+    mockToolbarConfig = { pinned: ['share'], overflow: ['copy', 'delete'] };
+    renderProvider();
+    expect(mockUsePreference).toHaveBeenCalledTimes(1);
+    expect(mockUsePreference).toHaveBeenCalledWith('ui.chat.assistant_toolbar_actions');
+    expect(probeRef.current!.state.toolbarConfig.pinned).toEqual(['share']);
+    expect(probeRef.current!.state.toolbarConfig.overflow).toEqual([
+      'copy',
+      'readAloud',
+      'retry',
+      'answerWith',
+      'fork',
+      'edit',
+      'translate',
+      'delete',
+    ]);
+  });
+
+  test('mounts the manager on demand and unmounts only after it finishes closing', () => {
+    const dismiss = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => {});
+    renderProvider();
+    expect(renderer!.root.findAllByType('AssistantToolbarManageSheet')).toHaveLength(0);
+    act(() => probeRef.current!.actions.openToolbarManager());
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(renderer!.root.findByType('AssistantToolbarManageSheet').props.open).toBe(true);
+    act(() => renderer!.root.findByType('AssistantToolbarManageSheet').props.onClose());
+    expect(renderer!.root.findByType('AssistantToolbarManageSheet').props.open).toBe(false);
+    act(() => renderer!.root.findByType('AssistantToolbarManageSheet').props.onClosed());
+    expect(renderer!.root.findAllByType('AssistantToolbarManageSheet')).toHaveLength(0);
+    act(() => probeRef.current!.actions.openToolbarManager());
+    expect(renderer!.root.findByType('AssistantToolbarManageSheet').props.open).toBe(true);
+    dismiss.mockRestore();
+  });
+
+  test('persists manager changes immediately and reports rejected writes', async () => {
+    renderProvider();
+    act(() => probeRef.current!.actions.openToolbarManager());
+    const next = {
+      pinned: ['share'],
+      overflow: ['copy', 'readAloud', 'retry', 'answerWith', 'fork', 'edit', 'translate', 'delete'],
+    } satisfies AssistantMessageToolbarConfig;
+    const sheet = renderer!.root.findByType('AssistantToolbarManageSheet');
+    await act(async () => sheet.props.onChange(next));
+    expect(mockSetToolbarConfig).toHaveBeenCalledWith(next, { optimistic: true });
+    expect(mockToastShow).not.toHaveBeenCalled();
+    mockSetToolbarConfig.mockRejectedValueOnce(new Error('write failed'));
+    await act(async () => sheet.props.onChange(next));
+    expect(mockToastShow).toHaveBeenCalledWith({
+      label: 'common.reorderFailed',
+      variant: 'danger',
+    });
+  });
+
+  it('keeps question and answer editability separate', () => {
+    mockQuestionEnabled = false;
+    renderProvider();
+    expect([...probeRef.current!.state.editableQuestionIds]).toEqual(['user-1']);
+    expect([...probeRef.current!.state.editableAnswerIds]).toEqual(['assistant-1']);
+    expect(probeRef.current!.state.isEditQuestionDisabled).toBe(true);
+    expect(probeRef.current!.state.isEditAnswerDisabled).toBe(false);
+    mockQuestionEnabled = true;
+    mockAnswerEnabled = false;
+    act(() => renderer!.update(<ProviderHarness probeRef={probeRef} />));
+    expect(probeRef.current!.state.isEditQuestionDisabled).toBe(false);
+    expect(probeRef.current!.state.isEditAnswerDisabled).toBe(true);
+  });
+
+  function startCopy(messageId: string, text: string, notifySuccess?: boolean) {
+    act(() => probeRef.current?.actions.copyAssistantMessage({ messageId, text, notifySuccess }));
   }
 
-  async function copyAndFlush(messageId: string, text: string) {
+  async function copyAndFlush(messageId: string, text: string, notifySuccess?: boolean) {
     await act(async () => {
-      probeRef.current?.actions.copyAssistantMessage({ messageId, text });
+      probeRef.current?.actions.copyAssistantMessage({ messageId, text, notifySuccess });
       await Promise.resolve();
     });
   }
@@ -182,6 +305,16 @@ describe('AssistantMessageActionsProvider', () => {
     act(() => renderer?.unmount());
     renderer = undefined;
   }
+
+  test('disables message mutations while a retry is being prepared without an active execution', () => {
+    renderProvider();
+    expect(probeRef.current!.state.isRetryDisabled).toBe(false);
+    act(() => renderer!.update(<ProviderHarness probeRef={probeRef} isSubmitting />));
+    expect(probeRef.current!.state.isRetryDisabled).toBe(true);
+    expect(probeRef.current!.state.isDeleteDisabled).toBe(true);
+    act(() => renderer!.update(<ProviderHarness probeRef={probeRef} />));
+    expect(probeRef.current!.state.isRetryDisabled).toBe(false);
+  });
 
   test('remote presentation exposes copy and share without local transcript mutations', async () => {
     const share = jest.fn();
@@ -245,6 +378,9 @@ describe('AssistantMessageActionsProvider', () => {
     act(() => renderer?.update(<ProviderHarness probeRef={probeRef} />));
     expect(probeRef.current?.actions).toBe(actions);
     expect(probeRef.current?.state).toBe(state);
+    expect(probeRef.current?.actions.getSpeechContext?.()).toEqual({
+      title: 'Renamed while streaming',
+    });
 
     await act(async () => {
       probeRef.current?.actions.forkFromAssistantMessage?.({ messageId: 'assistant-1' });
@@ -262,19 +398,61 @@ describe('AssistantMessageActionsProvider', () => {
     expect(mockRetryMessage).not.toHaveBeenCalled();
   });
 
-  test('ignores repeated share taps until the chat regains focus', () => {
+  test('starts composer edit mode with the question text', () => {
     renderProvider();
-    act(() => {
-      probeRef.current?.actions.shareAssistantMessage({ messageId: 'answer-1' });
-      probeRef.current?.actions.shareAssistantMessage({ messageId: 'answer-2' });
+    act(() => probeRef.current?.actions.editQuestion!({ messageId: 'user-1' }));
+
+    // The composer owns the editing session from here: it submits through the
+    // chat controls and restores the typed edit when admission is rejected.
+    expect(mockBeginEdit).toHaveBeenCalledWith({
+      messageId: 'user-1',
+      initialText: 'Question',
+      attachmentCount: 0,
     });
+  });
 
-    expect(mockShare).toHaveBeenCalledTimes(1);
-    expect(mockShare).toHaveBeenCalledWith('answer-1', undefined);
+  test('disables message actions during share selection and restores them on cancellation', () => {
+    const store = createChatShareSelectionStore();
+    mockShare
+      .mockImplementationOnce(store.beginSelection)
+      .mockImplementationOnce(store.beginSelection);
+    act(() => {
+      renderer = create(
+        <ChatShareSelectionStoreContext value={store}>
+          <ProviderHarness probeRef={probeRef} />
+        </ChatShareSelectionStoreContext>,
+      );
+    });
+    expect(probeRef.current!.state.isAssistantToolbarEnabled).toBe(true);
+    act(() => probeRef.current!.actions.openToolbarManager());
+    expect(renderer!.root.findByType('AssistantToolbarManageSheet').props.open).toBe(true);
 
-    act(() => mockFocusEffect?.());
-    act(() => probeRef.current?.actions.shareAssistantMessage({ messageId: 'answer-3' }));
+    act(() => probeRef.current!.actions.shareAssistantMessage({ messageId: 'answer-1' }));
+    expect(renderer!.root.findByType('AssistantToolbarManageSheet').props.open).toBe(false);
+    act(() => renderer!.root.findByType('AssistantToolbarManageSheet').props.onClosed());
+    expect(renderer!.root.findAllByType('AssistantToolbarManageSheet')).toHaveLength(0);
+    expect(probeRef.current!.state).toMatchObject({
+      isAssistantToolbarEnabled: false,
+      isDeleteDisabled: true,
+      isRetryDisabled: true,
+    });
+    act(() =>
+      probeRef.current!.actions.deleteMessageTurn!({ turnId: 'turn-1', messageId: 'assistant-1' }),
+    );
+    expect(mockAlertConfirm).not.toHaveBeenCalled();
+
+    act(() => store.cancelSelection());
+    expect(probeRef.current!.state).toMatchObject({
+      isAssistantToolbarEnabled: true,
+      isDeleteDisabled: false,
+      isRetryDisabled: false,
+    });
+    expect(renderer!.root.findAllByType('AssistantToolbarManageSheet')).toHaveLength(0);
+
+    act(() => probeRef.current!.actions.shareAssistantMessage({ messageId: 'answer-2' }));
     expect(mockShare).toHaveBeenCalledTimes(2);
+    expect(mockShare).toHaveBeenLastCalledWith('answer-2', undefined);
+    expect(probeRef.current!.state.isAssistantToolbarEnabled).toBe(false);
   });
 
   test('shows copied feedback until it expires', async () => {
@@ -284,25 +462,61 @@ describe('AssistantMessageActionsProvider', () => {
 
     expect(mockSetStringAsync).toHaveBeenCalledWith('Answer');
     expect(probeRef.current?.state.copiedMessageId).toBe('assistant-1');
+    expect(mockToastShow).not.toHaveBeenCalled();
 
     act(() => jest.advanceTimersByTime(1_200));
 
     expect(probeRef.current?.state.copiedMessageId).toBeUndefined();
   });
 
-  test('routes copy failures to logging and user feedback', async () => {
-    const error = new Error('copy failed');
-    mockSetStringAsync.mockRejectedValueOnce(error);
+  test('confirms overflow copy only after the clipboard write succeeds', async () => {
+    const clipboardWrite = createDeferred<void>();
+    mockSetStringAsync.mockReturnValueOnce(clipboardWrite.promise);
     renderProvider();
 
-    await copyAndFlush('assistant-1', 'Answer');
+    startCopy('assistant-1', 'Answer', true);
+    expect(mockToastShow).not.toHaveBeenCalled();
+    expect(probeRef.current!.state.copiedMessageId).toBeUndefined();
+    await act(async () => clipboardWrite.resolve());
 
-    expect(mockLoggerError).toHaveBeenCalledWith('Copy assistant message failed', error);
+    expect(probeRef.current!.state.copiedMessageId).toBe('assistant-1');
+    expect(mockToastShow).toHaveBeenCalledTimes(1);
     expect(mockToastShow).toHaveBeenCalledWith({
-      label: 'chat.messageActions.copyFailed',
-      variant: 'danger',
+      label: 'chat.messageActions.copied',
+      variant: 'success',
     });
   });
+
+  test('ignores stale overflow copy success after a newer copy completes', async () => {
+    const clipboardWrite = createDeferred<void>();
+    mockSetStringAsync.mockReturnValueOnce(clipboardWrite.promise);
+    renderProvider();
+
+    startCopy('assistant-1', 'First', true);
+    await copyAndFlush('assistant-2', 'Second');
+    await act(async () => clipboardWrite.resolve());
+
+    expect(probeRef.current!.state.copiedMessageId).toBe('assistant-2');
+    expect(mockToastShow).not.toHaveBeenCalled();
+  });
+
+  test.each([undefined, true])(
+    'routes copy failures to logging and user feedback (notifySuccess=%p)',
+    async (notifySuccess) => {
+      const error = new Error('copy failed');
+      mockSetStringAsync.mockRejectedValueOnce(error);
+      renderProvider();
+
+      await copyAndFlush('assistant-1', 'Answer', notifySuccess);
+
+      expect(mockLoggerError).toHaveBeenCalledWith('Copy assistant message failed', error);
+      expect(mockToastShow).toHaveBeenCalledWith({
+        label: 'chat.messageActions.copyFailed',
+        variant: 'danger',
+      });
+      expect(mockToastShow).toHaveBeenCalledTimes(1);
+    },
+  );
 
   test('routes fork failures to logging and user feedback', async () => {
     const error = new Error('fork failed');
@@ -329,7 +543,9 @@ describe('AssistantMessageActionsProvider', () => {
   test('deletes a turn only after the destructive confirmation is accepted', async () => {
     renderProvider();
 
-    act(() => probeRef.current?.actions.deleteMessageTurn!({ turnId: 'turn-1' }));
+    act(() =>
+      probeRef.current?.actions.deleteMessageTurn!({ turnId: 'turn-1', messageId: 'assistant-1' }),
+    );
 
     // Nothing has happened yet: the alert is the gate, not a notification.
     expect(mockDeleteTurn).not.toHaveBeenCalled();
@@ -355,7 +571,9 @@ describe('AssistantMessageActionsProvider', () => {
     mockDeleteTurn.mockRejectedValueOnce(error);
     renderProvider();
 
-    act(() => probeRef.current?.actions.deleteMessageTurn!({ turnId: 'turn-1' }));
+    act(() =>
+      probeRef.current?.actions.deleteMessageTurn!({ turnId: 'turn-1', messageId: 'assistant-1' }),
+    );
     await act(async () => {
       mockAlertConfirm.mock.lastCall![0].onConfirm();
       await Promise.resolve();
@@ -392,7 +610,7 @@ describe('AssistantMessageActionsProvider', () => {
     mockSetStringAsync.mockReturnValueOnce(firstClipboardWrite.promise);
     renderProvider();
 
-    startCopy('assistant-1', 'First');
+    startCopy('assistant-1', 'First', true);
     await copyAndFlush('assistant-2', 'Second');
     await act(async () => firstClipboardWrite.reject(error));
 
@@ -405,7 +623,7 @@ describe('AssistantMessageActionsProvider', () => {
     mockSetStringAsync.mockReturnValueOnce(clipboardWrite.promise);
     renderProvider();
 
-    startCopy('assistant-1', 'Answer');
+    startCopy('assistant-1', 'Answer', true);
     unmountProvider();
     const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
     setTimeoutSpy.mockClear();
@@ -442,3 +660,17 @@ describe('AssistantMessageActionsProvider', () => {
     expect(probeRef.current?.state.copiedMessageId).toBeUndefined();
   });
 });
+
+let mockToolbarConfig: AssistantMessageToolbarConfig;
+const mockSetToolbarConfig = jest.fn(
+  async (_value: AssistantMessageToolbarConfig, _options: unknown) => undefined,
+);
+const mockUsePreference = jest.fn((_key: string) => [mockToolbarConfig, mockSetToolbarConfig]);
+jest.mock('@/frontend/data/hooks', () => ({
+  usePreference: (key: string) => mockUsePreference(key),
+}));
+
+jest.mock('../../components/AssistantToolbarManageSheet', () => ({
+  AssistantToolbarManageSheet: (props: object) =>
+    jest.requireActual('react').createElement('AssistantToolbarManageSheet', props),
+}));

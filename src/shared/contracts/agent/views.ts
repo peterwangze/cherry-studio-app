@@ -19,6 +19,7 @@ import {
   SkillActivationSchema,
   SkillTextReferenceSchema,
 } from '@/shared/data/types/skill';
+import { SshTextReferenceSchema } from '@/shared/data/types/ssh';
 import { TEXT_PREVIEW_MAX_CHARACTERS } from '@/shared/utils/textPreview';
 
 import { AiFailureSnapshotSchema as AgentFailureSnapshotSchema } from '../aiFailure';
@@ -142,6 +143,7 @@ export const AgentSessionViewSchema = z.strictObject({
   workspaceFolderId: z.string().min(1).nullable().optional(),
   id: z.string().min(1),
   agentId: z.string().min(1),
+  model: UniqueModelIdSchema.nullable().optional(),
   name: z.string(),
   isNameManuallyEdited: z.boolean(),
   /**
@@ -182,6 +184,7 @@ export const AgentErrorViewSchema = z
       'MESSAGE_UNREADABLE',
       'MESSAGE_CONFLICT',
       'SESSION_BUSY',
+      'SESSION_RECOVERY_FAILED',
       'CAPABILITY_UNSUPPORTED',
       'TOOL_CALLING_UNSUPPORTED',
       'ATTACHMENT_INVALID',
@@ -271,6 +274,60 @@ export const AgentToolResultSchema = z.strictObject({
   ),
 });
 
+export const DeferredToolResultRefSchema = z.strictObject({
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCallId: z.string(),
+  partId: z.string().min(1),
+  byteLength: z.number().int().nonnegative(),
+  excerpt: z.string().max(512).optional(),
+});
+export type DeferredToolResultRef = z.infer<typeof DeferredToolResultRefSchema>;
+
+const summaryText = z.string().max(512).optional();
+const summaryNumber = z.number().optional();
+export const DeferredToolOutputSummarySchema = z.strictObject({
+  isError: z.boolean().optional(),
+  status: summaryText,
+  exitCode: summaryNumber,
+  state: summaryText,
+  error: summaryText,
+  filename: summaryText,
+  lineCount: summaryNumber,
+  startLine: summaryNumber,
+  totalLines: summaryNumber,
+  characterCount: summaryNumber,
+  offset: summaryNumber,
+  totalCharacters: summaryNumber,
+  code: summaryText,
+  replacements: summaryNumber,
+  size: summaryNumber,
+  name: summaryText,
+  hasErrorMessage: z.boolean().optional(),
+  hasScriptOutput: z.boolean().optional(),
+  toolSearchResultCount: z.number().int().nonnegative().optional(),
+  catalogTotal: summaryNumber,
+});
+export type DeferredToolOutputSummary = z.infer<typeof DeferredToolOutputSummarySchema>;
+
+export const DeferredToolOutputSchema = z.strictObject({
+  $deferredToolResult: DeferredToolResultRefSchema,
+  artifacts: AgentToolResultSchema.shape.artifacts,
+  mcpSource: McpResultSourceSchema.optional(),
+  mcpApp: McpAppReferenceSchema.optional(),
+  summary: DeferredToolOutputSummarySchema.optional(),
+});
+export type DeferredToolOutput = z.infer<typeof DeferredToolOutputSchema>;
+
+export function isDeferredToolOutput(value: unknown): value is DeferredToolOutput {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    '$deferredToolResult' in value &&
+    DeferredToolOutputSchema.safeParse(value).success
+  );
+}
+
 const TERMINAL_TOOL_STATES = new Set(['output-available', 'denied', 'error', 'interrupted']);
 
 const DeniedToolResultSchema = z.strictObject({
@@ -348,6 +405,11 @@ const AgentToolMessagePartSchema = z
           : part.state === 'interrupted'
             ? InterruptedToolResultSchema
             : AgentToolResultSchema;
+    if (
+      (part.state === 'output-available' || part.state === 'error') &&
+      isDeferredToolOutput(part.output)
+    )
+      return;
     if (!outputSchema.safeParse(part.output).success) {
       context.addIssue({
         code: 'custom',
@@ -357,7 +419,7 @@ const AgentToolMessagePartSchema = z
     }
   });
 
-export const AgentMessagePartSchema = z.union([
+export const AgentMessagePartSchema = z.discriminatedUnion('type', [
   z.strictObject({
     id: z.string().min(1),
     type: z.literal('data-search-suggestions'),
@@ -384,6 +446,7 @@ export const AgentMessagePartSchema = z.union([
       pluginReferences: z.array(PluginTextReferenceSchema).optional(),
       skillReferences: z.array(SkillTextReferenceSchema).optional(),
       selectionReferences: z.array(SelectionTextReferenceSchema).optional(),
+      sshReferences: z.array(SshTextReferenceSchema).optional(),
       skillSelections: z.array(SkillActivationSchema).max(8).optional(),
       skillAction: SkillActionSchema.optional(),
       state: z.enum(['streaming', 'done']),
@@ -426,6 +489,9 @@ export const AgentReasoningDetailSchema = z.strictObject({
   state: z.enum(['streaming', 'done']),
 });
 export type AgentReasoningDetail = z.infer<typeof AgentReasoningDetailSchema>;
+
+export const AgentToolOutputDetailSchema = z.strictObject({ output: JsonValueSchema });
+export type AgentToolOutputDetail = z.infer<typeof AgentToolOutputDetailSchema>;
 
 /** One alternative at a message-tree branch point, in creation order. */
 export const AgentMessageSiblingSchema = z.strictObject({
@@ -480,15 +546,18 @@ export const AgentInputPartSchema = z.union([
       pluginReferences: z.array(PluginTextReferenceSchema).optional(),
       skillReferences: z.array(SkillTextReferenceSchema).optional(),
       selectionReferences: z.array(SelectionTextReferenceSchema).optional(),
+      sshReferences: z.array(SshTextReferenceSchema).optional(),
     })
     .refine(hasQuotePair, { message: 'Quote and author must occur together.' })
     .refine(
-      ({ text, pluginReferences, skillReferences, selectionReferences }) => {
+      ({ text, pluginReferences, skillReferences, selectionReferences, sshReferences, quotes }) => {
         let end = 0;
         return [
           ...(pluginReferences ?? []),
           ...(skillReferences ?? []),
           ...(selectionReferences ?? []),
+          ...(sshReferences ?? []),
+          ...(quotes ?? []).flatMap((quote) => (quote.reference ? [quote.reference] : [])),
         ]
           .sort((left, right) => left.offset - right.offset)
           .every((reference) => {

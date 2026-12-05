@@ -13,13 +13,22 @@ export { ComposerDock } from './components/ComposerDock';
 export { ComposerEditor, ComposerEditorAccessories } from './components/ComposerEditor';
 export { ComposerField } from './components/ComposerField';
 export { ComposerMenu } from './components/ComposerMenu';
-export { ComposerModelPill } from './components/ComposerModelPill';
+export { ComposerModelPill, ComposerModelPillButton } from './components/ComposerModelPill';
 export { ComposerSessionProvider } from './components/ComposerSessionProvider';
-export { ComposerSurface, type ComposerSendPayload } from './components/ComposerSurface';
+export {
+  ComposerSurface,
+  type ComposerSendPayload,
+  useComposerSubmit,
+} from './components/ComposerSurface';
+export { useComposerMediaActions } from './hooks/useComposerMediaActions';
 export { useComposerDocumentPicker } from './hooks/useComposerDocumentPicker';
 export {
   type ComposerAttachmentStore,
   useComposerActions,
+  useComposerAttachments,
+  useComposerDraftSelector,
+  useComposerHasSendableContent,
+  useComposerIsSubmitting,
   useComposerMeta,
   useComposerPresentationActions,
   useComposerPresentationState,
@@ -28,3 +37,12 @@ export {
 
 export { useComposerSendError } from './hooks/useComposerSendError';
 export { ComposerDismissArea } from './components/ComposerDismissArea';
+
+export { getComposerExtraBottomOffset } from './utils/composerDockOffset';
+export { useComposerHandoffAppend } from './hooks/useComposerHandoffAppend';
+export { useComposerEvents } from './hooks/useComposerEvents';
+export { useComposerKeyboardInterruption } from './hooks/useComposerKeyboardInterruption';
+export { useComposerPickerSession } from './hooks/useComposerPickerSession';
+export { useComposerDraftModelHandoff } from './hooks/useComposerDraftModelHandoff';
+export { useComposerDeliveryReceipt } from './hooks/useComposerDeliveryReceipt';
+export { useChatInputReasoningEffortSelection } from './hooks/useChatInputReasoningEffortSelection';

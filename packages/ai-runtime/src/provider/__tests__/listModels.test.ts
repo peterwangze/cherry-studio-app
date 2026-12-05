@@ -1,9 +1,18 @@
 import type * as AiSdkProviderUtils from '@ai-sdk/provider-utils';
-import { ENDPOINT_TYPE, MODEL_CAPABILITY } from '@cherrystudio/universal/data/types/model';
+import {
+  ENDPOINT_TYPE,
+  MODALITY,
+  MODEL_CAPABILITY,
+} from '@cherrystudio/universal/data/types/model';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { ModelListContext } from '../listModels';
 import { DEFAULT_VERTEX_MODEL_PUBLISHERS } from '../listModels/vertex';
-import { AIHubMixModelsResponseSchema } from '../listModelsSchemas';
+import {
+  AIHubMixModelsResponseSchema,
+  CommandCodeModelsResponseSchema,
+  TokenDanceModelsResponseSchema,
+} from '../listModelsSchemas';
 import { makeProvider } from './fixtures';
 
 // Mock credential callbacks and provider-utils' getFromApi to capture request URLs and headers
@@ -14,12 +23,14 @@ const {
   getVertexAccessTokenMock,
   getCopilotTokenMock,
   aiSdkGetFromApiMock,
+  postJsonToApiMock,
 } = vi.hoisted(() => ({
   getRotatedApiKeyMock: vi.fn<(providerId: string) => string>(),
   getAuthConfigMock: vi.fn(),
   getVertexAccessTokenMock: vi.fn(),
   getCopilotTokenMock: vi.fn(),
   aiSdkGetFromApiMock: vi.fn(),
+  postJsonToApiMock: vi.fn(),
 }));
 
 vi.mock('@ai-sdk/provider-utils', async (importOriginal) => {
@@ -27,6 +38,7 @@ vi.mock('@ai-sdk/provider-utils', async (importOriginal) => {
   return {
     ...actual,
     getFromApi: aiSdkGetFromApiMock,
+    postJsonToApi: postJsonToApiMock,
   };
 });
 
@@ -37,6 +49,7 @@ function listModels(
   provider: Parameters<typeof listPortableModels>[0],
   signal?: AbortSignal,
   options?: { throwOnError?: boolean },
+  contextOverrides: Partial<ModelListContext> = {},
 ) {
   return listPortableModels(
     provider,
@@ -46,6 +59,7 @@ function listModels(
       getCopilotToken: async (headers) => (await getCopilotTokenMock(null, headers)).token,
       getRotatedApiKey: getRotatedApiKeyMock,
       getVertexAccessToken: getVertexAccessTokenMock,
+      ...contextOverrides,
     },
     signal,
     options,
@@ -56,6 +70,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   getRotatedApiKeyMock.mockReturnValue('AIza-secret-key');
   getCopilotTokenMock.mockResolvedValue({ token: 'copilot-token' });
+  postJsonToApiMock.mockResolvedValue({ value: {} });
   // listModels' getFromApi wrapper reads `value` off the provider-utils result.
   aiSdkGetFromApiMock.mockResolvedValue({
     value: {
@@ -79,6 +94,22 @@ function makeGeminiProvider() {
 }
 
 describe('listModels — default grouping', () => {
+  it('strips query and fragment suffixes from imported model IDs', async () => {
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: { data: [{ id: 'vendor/model?route=fast#details' }, { id: 'other-model?#' }] },
+    });
+    const models = await listModels(makeProvider({ id: 'custom' }));
+    expect(models).toMatchObject([
+      {
+        id: 'custom::vendor/model',
+        apiModelId: 'vendor/model',
+        name: 'vendor/model',
+        group: 'vendor',
+      },
+      { id: 'custom::other-model', apiModelId: 'other-model' },
+    ]);
+  });
+
   it.each(['7f8b0f84-36d1-45ec-9f49-0bfb535ab38d', 'opencode'])(
     'derives model-family groups instead of using provider id %s',
     async (providerId) => {
@@ -104,6 +135,75 @@ describe('listModels — default grouping', () => {
       expect(models.map((model) => model.group)).not.toContain(providerId);
     },
   );
+});
+
+describe('listModels — Poe endpoint discovery', () => {
+  it.each(['poe', 'poe-copy'])('uses each bot declaration on %s', async (id) => {
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: {
+        data: [
+          { id: 'community', supported_endpoints: ['/v1/chat/completions'] },
+          { id: 'claude', supported_endpoints: ['/v1/messages', '/v1/chat/completions'] },
+          { id: 'responses', supported_endpoints: ['/v1/responses', '/v1/chat/completions'] },
+        ],
+      },
+    });
+    const provider = makeProvider({
+      id,
+      presetProviderId: 'poe',
+      defaultChatEndpoint: ENDPOINT_TYPE.OPENAI_RESPONSES,
+      endpointConfigs: { [ENDPOINT_TYPE.OPENAI_RESPONSES]: { baseUrl: 'https://poe.test/v1' } },
+    });
+    const models = await listModels(provider, undefined, undefined, {
+      getModelEndpointTypes: () => [ENDPOINT_TYPE.OPENAI_RESPONSES],
+    });
+    expect(models.map((model) => model.endpointTypes)).toEqual([
+      [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS],
+      [ENDPOINT_TYPE.ANTHROPIC_MESSAGES, ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS],
+      [ENDPOINT_TYPE.OPENAI_RESPONSES],
+    ]);
+  });
+
+  it('keeps known registry routes and defaults an unknown bot to chat completions without declarations', async () => {
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: { data: [{ id: 'known' }, { id: 'unknown' }] },
+    });
+    const models = await listModels(makeProvider({ id: 'poe' }), undefined, undefined, {
+      getModelEndpointTypes: (id) =>
+        id === 'known' ? [ENDPOINT_TYPE.OPENAI_RESPONSES] : undefined,
+    });
+    expect(models.map((model) => model.endpointTypes)).toEqual([
+      [ENDPOINT_TYPE.OPENAI_RESPONSES],
+      [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS],
+    ]);
+  });
+});
+
+describe('listModels — malformed entry diagnostics', () => {
+  it('returns the valid models and reports skipped entries through the existing observer', async () => {
+    aiSdkGetFromApiMock.mockImplementationOnce(async ({ successfulResponseHandler }) =>
+      successfulResponseHandler({
+        response: new Response(
+          JSON.stringify({ data: [{ id: 'valid-model' }, { name: 'missing-id' }] }),
+          {
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+        url: 'https://provider.test/v1/models',
+        requestBodyValues: undefined,
+      }),
+    );
+    const diagnostics = vi.fn();
+    const models = await listModels(makeProvider({ id: 'custom' }), undefined, undefined, {
+      diagnostics,
+    });
+    expect(models.map((model) => model.apiModelId)).toEqual(['valid-model']);
+    expect(diagnostics.mock.calls[0]![0]).toMatchObject({
+      code: 'model-list-entries-skipped',
+      providerId: 'custom',
+      error: expect.objectContaining({ message: 'Skipped 1 malformed model-list entries' }),
+    });
+  });
 });
 
 describe('listModels — Ollama capabilities', () => {
@@ -134,18 +234,31 @@ describe('listModels — Ollama capabilities', () => {
         ],
       },
     });
+    postJsonToApiMock.mockResolvedValueOnce({
+      value: {
+        model_info: {
+          'general.architecture': 'qwen3',
+          'qwen3.context_length': 65536,
+        },
+      },
+    });
 
     const models = await listModels(makeOllamaProvider());
 
     expect(models[0]).toMatchObject({
       apiModelId: 'qwen3:32b-q4_K_M',
-      capabilities: [MODEL_CAPABILITY.REASONING],
+      capabilities: [MODEL_CAPABILITY.REASONING, MODEL_CAPABILITY.FUNCTION_CALL],
+      contextWindow: 65536,
     });
-    expect(models[0].reasoning).toBeUndefined();
-    expect(models[1]).toMatchObject({ capabilities: [] });
-    expect(models[1].reasoning).toBeUndefined();
-    expect(aiSdkGetFromApiMock.mock.calls[0][0]).toMatchObject({
+    expect(models[0]!.reasoning).toBeUndefined();
+    expect(models[1]).toMatchObject({ capabilities: [MODEL_CAPABILITY.EMBEDDING] });
+    expect(models[1]!.reasoning).toBeUndefined();
+    expect(aiSdkGetFromApiMock.mock.calls[0]![0]).toMatchObject({
       url: 'http://ollama.test:11434/api/tags',
+    });
+    expect(postJsonToApiMock.mock.calls[0]![0]).toMatchObject({
+      url: 'http://ollama.test:11434/api/show',
+      body: { model: 'qwen3:32b-q4_K_M' },
     });
   });
 });
@@ -157,7 +270,7 @@ describe('listModels — geminiFetcher API key transport', () => {
     await listModels(provider);
 
     expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(1);
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as {
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as {
       url: string;
       headers: Record<string, string>;
     };
@@ -185,9 +298,9 @@ describe('listModels — geminiFetcher API key transport', () => {
 
     await listModels(provider);
 
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as { headers: Record<string, string> };
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as { headers: Record<string, string> };
     expect(call.headers['x-goog-api-key']).toBe('AIza-secret-key');
-    expect(call.headers['X-Custom']).toBe('on');
+    expect(new Headers(call.headers).get('X-Custom')).toBe('on');
   });
 
   it('maps the listed models, stripping the models/ prefix from the id', async () => {
@@ -196,8 +309,60 @@ describe('listModels — geminiFetcher API key transport', () => {
     const models = await listModels(provider);
 
     expect(models).toHaveLength(1);
-    expect(models[0].apiModelId).toBe('gemini-2.0-flash');
-    expect(models[0].name).toBe('Gemini 2.0 Flash');
+    expect(models[0]!.apiModelId).toBe('gemini-2.0-flash');
+    expect(models[0]!.name).toBe('Gemini 2.0 Flash');
+  });
+
+  it('follows opaque page tokens, deduplicates models, and classifies predict and embed methods', async () => {
+    const chat = { name: 'models/gemini-chat', supportedGenerationMethods: ['generateContent'] };
+    aiSdkGetFromApiMock
+      .mockResolvedValueOnce({ value: { models: [chat], nextPageToken: 'page/2+=' } })
+      .mockResolvedValueOnce({
+        value: {
+          models: [
+            chat,
+            {
+              name: 'models/imagen-preview',
+              supportedGenerationMethods: ['generateContent', 'predict'],
+            },
+            {
+              name: 'models/new-vector-model',
+              supportedGenerationMethods: ['asyncBatchEmbedContent'],
+            },
+            { name: 'models/music', supportedGenerationMethods: ['bidiGenerateMusic'] },
+            { name: 'models/token-counter', supportedGenerationMethods: ['countTokens'] },
+          ],
+          nextPageToken: null,
+        },
+      });
+    const signal = new AbortController().signal;
+    const models = await listModels(makeGeminiProvider(), signal);
+    const [first, second] = aiSdkGetFromApiMock.mock.calls.map(([call]) => call);
+    expect(new URL(second.url).searchParams.get('pageToken')).toBe('page/2+=');
+    expect(second).toMatchObject({ headers: first.headers, abortSignal: signal });
+    expect(models).toMatchObject([
+      { apiModelId: 'gemini-chat', supportsStreaming: true },
+      {
+        apiModelId: 'imagen-preview',
+        capabilities: [MODEL_CAPABILITY.IMAGE_GENERATION],
+        outputModalities: [MODALITY.IMAGE],
+        supportsStreaming: false,
+      },
+      {
+        apiModelId: 'new-vector-model',
+        capabilities: [MODEL_CAPABILITY.EMBEDDING],
+        outputModalities: [MODALITY.VECTOR],
+        supportsStreaming: false,
+      },
+    ]);
+  });
+
+  it('rejects a repeated page token instead of requesting the same page indefinitely', async () => {
+    aiSdkGetFromApiMock.mockResolvedValue({ value: { models: [], nextPageToken: 'same' } });
+    await expect(
+      listModels(makeGeminiProvider(), undefined, { throwOnError: true }),
+    ).rejects.toThrow('repeated page token');
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(2);
   });
 
   it('drops audio and video generation models, keeping chat, image, and embedding models', async () => {
@@ -339,7 +504,7 @@ describe('listModels — anthropicFetcher (x-api-key + anthropic-version transpo
     const models = await listModels(makeAnthropicProvider());
 
     expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(1);
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as {
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as {
       url: string;
       headers: Record<string, string>;
     };
@@ -349,9 +514,9 @@ describe('listModels — anthropicFetcher (x-api-key + anthropic-version transpo
     expect(call.headers.Authorization).toBeUndefined();
 
     expect(models).toHaveLength(1);
-    expect(models[0].apiModelId).toBe('claude-opus-4-8');
-    expect(models[0].name).toBe('Claude Opus 4.8');
-    expect(models[0].ownedBy).toBe('anthropic');
+    expect(models[0]!.apiModelId).toBe('claude-opus-4-8');
+    expect(models[0]!.name).toBe('Claude Opus 4.8');
+    expect(models[0]!.ownedBy).toBe('anthropic');
   });
 
   it('routes copied Anthropic providers (uuid id + presetProviderId) through the Anthropic fetcher (REGRESSION)', async () => {
@@ -369,7 +534,7 @@ describe('listModels — anthropicFetcher (x-api-key + anthropic-version transpo
 
     const models = await listModels(copied);
 
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as { headers: Record<string, string> };
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as { headers: Record<string, string> };
     expect(call.headers['anthropic-version']).toBe('2023-06-01');
     // dedup keeps a single entry for the repeated id
     expect(models.map((m) => m.apiModelId)).toEqual(['claude-opus-4-8']);
@@ -377,6 +542,20 @@ describe('listModels — anthropicFetcher (x-api-key + anthropic-version transpo
 });
 
 describe('listModels — copilotFetcher (preset-aware routing)', () => {
+  it('replaces the configured Authorization header regardless of casing', async () => {
+    const provider = makeProvider({
+      id: 'copilot',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: { baseUrl: 'https://api.githubcopilot.com' },
+      },
+      settings: { extraHeaders: { authorization: 'Bearer custom' } },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({ value: { data: [{ id: 'gpt-4o' }] } });
+    await listModels(provider);
+    const headers = new Headers(aiSdkGetFromApiMock.mock.calls[0]![0].headers);
+    expect(headers.get('authorization')).toBe('Bearer copilot-token');
+  });
+
   it('routes copied Copilot providers (uuid id + presetProviderId) through the Copilot fetcher and its audio filter (REGRESSION)', async () => {
     const copiedCopilotProvider = makeProvider({
       id: 'c1a2b3c4-d5e6-7f80-9012-3456789abcde',
@@ -456,6 +635,7 @@ describe('listModels — openRouterFetcher image models', () => {
             default: 'https://openrouter.example/models',
             embedding: 'https://openrouter.example/embeddings/models',
             image: 'https://openrouter.example/images/models',
+            reranker: 'https://openrouter.example/models?output_modalities=rerank',
           },
         },
         [ENDPOINT_TYPE.OPENAI_IMAGE_GENERATION]: {
@@ -482,6 +662,9 @@ describe('listModels — openRouterFetcher image models', () => {
           },
         });
       }
+      if (url.endsWith('output_modalities=rerank')) {
+        return Promise.resolve({ value: { data: [{ id: 'provider/rerank-v1' }] } });
+      }
       return Promise.resolve({
         value: { data: [{ id: 'anthropic/claude-sonnet-4' }, { id: 'openai/gpt-image-2' }] },
       });
@@ -493,12 +676,14 @@ describe('listModels — openRouterFetcher image models', () => {
       'https://openrouter.example/models',
       'https://openrouter.example/embeddings/models',
       'https://openrouter.example/images/models',
+      'https://openrouter.example/models?output_modalities=rerank',
     ]);
     expect(models.map((model) => model.apiModelId)).toEqual([
       'anthropic/claude-sonnet-4',
       'openai/gpt-image-2',
       'openai/text-embedding-3-small',
       'sourceful/riverflow-v2.5-fast',
+      'provider/rerank-v1',
     ]);
     expect(models.find((model) => model.apiModelId === 'openai/gpt-image-2')).toMatchObject({
       capabilities: [MODEL_CAPABILITY.IMAGE_GENERATION],
@@ -511,6 +696,7 @@ describe('listModels — openRouterFetcher image models', () => {
       endpointTypes: [ENDPOINT_TYPE.OPENAI_IMAGE_GENERATION],
       name: 'Sourceful: Riverflow V2.5 Fast',
     });
+    expect(models.at(-1)?.capabilities).toEqual([MODEL_CAPABILITY.RERANK]);
   });
 
   it('keeps the primary and embedding catalogs when the image catalog fails in strict sync mode', async () => {
@@ -532,6 +718,251 @@ describe('listModels — openRouterFetcher image models', () => {
   });
 });
 
+describe('listModels — provider-advertised routes', () => {
+  it('uses TokenDance protocols, limits, and configured listing URL for a copied provider', async () => {
+    const url = 'https://tokendance.example/catalog';
+    const provider = makeProvider({
+      id: 'tokendance-copy',
+      presetProviderId: 'tokendance',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: { modelsApiUrls: { default: url } },
+      },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: TokenDanceModelsResponseSchema.parse({
+        data: [
+          {
+            id: 'code',
+            name: 'Code',
+            context_length: 64000,
+            description: 'Coding model',
+            supported_protocols: ['anthropic:messages', 'openai:responses'],
+          },
+          { id: 'vectors', supported_protocols: ['openai:embeddings'] },
+          { id: 'unsupported', supported_protocols: null },
+        ],
+      }),
+    });
+    expect(await listModels(provider)).toMatchObject([
+      {
+        apiModelId: 'code',
+        name: 'Code',
+        contextWindow: 64000,
+        description: 'Coding model',
+        endpointTypes: [ENDPOINT_TYPE.ANTHROPIC_MESSAGES, ENDPOINT_TYPE.OPENAI_RESPONSES],
+      },
+      {
+        apiModelId: 'vectors',
+        endpointTypes: [ENDPOINT_TYPE.OPENAI_EMBEDDINGS],
+        capabilities: [MODEL_CAPABILITY.EMBEDDING],
+      },
+    ]);
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(expect.objectContaining({ url }));
+    expect(getRotatedApiKeyMock).toHaveBeenCalledWith('tokendance-copy');
+  });
+
+  it('uses Command Code routes and honors registry preferences only among advertised routes', async () => {
+    const url = 'https://commandcode.example/provider/v1/models';
+    const provider = makeProvider({
+      id: 'commandcode-copy',
+      presetProviderId: 'commandcode',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: { modelsApiUrls: { default: url } },
+      },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: CommandCodeModelsResponseSchema.parse({
+        data: [
+          {
+            id: 'messages',
+            owned_by: 'commandcode',
+            context_length: 100000,
+            supported_endpoints: [' /v1/messages/ '],
+          },
+          { id: 'multiple', supported_endpoints: ['/chat/completions', 'responses'] },
+          { id: 'fallback', supported_endpoints: null },
+        ],
+      }),
+    });
+    const models = await listModels(provider, undefined, undefined, {
+      getModelEndpointTypes: () => [ENDPOINT_TYPE.OPENAI_RESPONSES],
+    });
+    expect(models).toMatchObject([
+      {
+        apiModelId: 'messages',
+        ownedBy: 'commandcode',
+        contextWindow: 100000,
+        endpointTypes: [ENDPOINT_TYPE.ANTHROPIC_MESSAGES],
+      },
+      { apiModelId: 'multiple', endpointTypes: [ENDPOINT_TYPE.OPENAI_RESPONSES] },
+      { apiModelId: 'fallback', endpointTypes: [ENDPOINT_TYPE.OPENAI_RESPONSES] },
+    ]);
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(expect.objectContaining({ url }));
+  });
+
+  it.each(['https://router.huggingface.co/v1/', 'https://hf-proxy.example/v1'])(
+    'declares Hugging Face router dialects only on the public router (%s)',
+    async (baseUrl) => {
+      const provider = makeProvider({
+        id: 'hf-copy',
+        presetProviderId: 'huggingface',
+        defaultChatEndpoint: ENDPOINT_TYPE.OPENAI_RESPONSES,
+        endpointConfigs: { [ENDPOINT_TYPE.OPENAI_RESPONSES]: { baseUrl } },
+      });
+      aiSdkGetFromApiMock.mockResolvedValue({ value: { data: [{ id: 'zai-org/GLM-5.1' }] } });
+      const [model] = await listModels(provider);
+      expect(model?.endpointTypes).toEqual(
+        baseUrl.includes('huggingface.co')
+          ? [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS, ENDPOINT_TYPE.ANTHROPIC_MESSAGES]
+          : undefined,
+      );
+      expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(
+        expect.objectContaining({ url: `${baseUrl.replace(/\/$/, '')}/models` }),
+      );
+    },
+  );
+});
+
+describe('listModels — local provider discovery', () => {
+  it('reads the OVMS v1 config and lists registered models across loading states', async () => {
+    const provider = makeProvider({
+      id: 'ovms',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: { baseUrl: 'http://ovms.test/v3/' },
+      },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: {
+        ready: { model_version_status: [{ state: 'AVAILABLE' }] },
+        loading: { model_version_status: [{ state: 'LOADING' }] },
+      },
+    });
+    expect(await listModels(provider)).toMatchObject([
+      { apiModelId: 'ready' },
+      { apiModelId: 'loading' },
+    ]);
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'http://ovms.test/v1/config' }),
+    );
+  });
+
+  it('lists LM Studio native model keys and falls back to the OpenAI route on older servers', async () => {
+    const provider = makeProvider({
+      id: 'lmstudio',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: { baseUrl: 'http://lmstudio.test/api/v0' },
+      },
+    });
+    aiSdkGetFromApiMock.mockResolvedValueOnce({
+      value: {
+        models: [
+          {
+            key: 'loaded-model',
+            display_name: 'Loaded Model',
+            capabilities: { vision: true, trained_for_tool_use: true },
+            max_context_length: 64000,
+          },
+          { key: 'vector-model', type: 'embedding' },
+        ],
+      },
+    });
+    expect(await listModels(provider)).toMatchObject([
+      {
+        apiModelId: 'loaded-model',
+        name: 'Loaded Model',
+        contextWindow: 64000,
+        capabilities: [MODEL_CAPABILITY.FUNCTION_CALL, MODEL_CAPABILITY.IMAGE_RECOGNITION],
+      },
+      { apiModelId: 'vector-model', endpointTypes: [ENDPOINT_TYPE.OPENAI_EMBEDDINGS] },
+    ]);
+    aiSdkGetFromApiMock
+      .mockRejectedValueOnce(new Error('native models unavailable'))
+      .mockResolvedValueOnce({ value: { data: [{ id: 'older-model' }] } });
+    expect(await listModels(provider)).toMatchObject([{ apiModelId: 'older-model' }]);
+    expect(aiSdkGetFromApiMock.mock.calls.map(([request]) => request.url)).toEqual([
+      'http://lmstudio.test/api/v1/models',
+      'http://lmstudio.test/api/v1/models',
+      'http://lmstudio.test/v1/models',
+    ]);
+  });
+
+  it('projects oMLX model limits and modalities, excluding hidden and diffusion models', async () => {
+    const provider = makeProvider({
+      id: 'omlx',
+      defaultChatEndpoint: ENDPOINT_TYPE.OPENAI_RESPONSES,
+      endpointConfigs: { [ENDPOINT_TYPE.OPENAI_RESPONSES]: { baseUrl: 'http://omlx.test/v2' } },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: {
+        models: [
+          {
+            id: 'vision',
+            model_type: 'vlm',
+            model_alias: 'Vision Model',
+            max_context_window: 128000,
+            max_tokens: 8192,
+          },
+          { id: 'hidden', model_type: 'llm', is_hidden: true },
+          { id: 'diffusion', model_type: 'llm', config_model_type: 'diffusion-block' },
+          { id: 'markitdown', model_type: 'markitdown' },
+        ],
+      },
+    });
+    expect(await listModels(provider)).toMatchObject([
+      {
+        apiModelId: 'vision',
+        name: 'Vision Model',
+        contextWindow: 128000,
+        maxOutputTokens: 8192,
+        inputModalities: [MODALITY.TEXT, MODALITY.IMAGE],
+        endpointTypes: [
+          ENDPOINT_TYPE.OPENAI_RESPONSES,
+          ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
+          ENDPOINT_TYPE.ANTHROPIC_MESSAGES,
+        ],
+      },
+      { apiModelId: 'markitdown', endpointTypes: [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS] },
+    ]);
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'http://omlx.test/v1/models/status' }),
+    );
+  });
+
+  it('lists nested ComfyUI image workflows without retrieving the stored API key', async () => {
+    const provider = makeProvider({
+      id: 'comfyui',
+      endpointConfigs: {
+        [ENDPOINT_TYPE.OPENAI_IMAGE_GENERATION]: { baseUrl: 'http://comfyui.test:8188/#' },
+      },
+    });
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: [
+        { name: 'portrait.json', type: 'file', path: 'workflows/nested/portrait.json' },
+        { name: 'a#b.json', type: 'file' },
+        { name: 'nested', type: 'directory' },
+      ],
+    });
+    const diagnostics = vi.fn();
+    expect(await listModels(provider, undefined, undefined, { diagnostics })).toMatchObject([
+      {
+        apiModelId: 'nested/portrait',
+        name: 'portrait',
+        endpointTypes: [ENDPOINT_TYPE.OPENAI_IMAGE_GENERATION],
+      },
+    ]);
+    expect(aiSdkGetFromApiMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'http://comfyui.test:8188/v2/userdata?path=workflows',
+        headers: { 'User-Agent': 'CherryStudio-Test' },
+      }),
+    );
+    expect(getRotatedApiKeyMock).not.toHaveBeenCalled();
+    expect(diagnostics).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'model-list-entries-skipped' }),
+    );
+  });
+});
+
 describe('listModels — copied preset provider routing', () => {
   it('routes a copied GitHub provider through the GitHub catalog fetcher', async () => {
     const provider = makeProvider({
@@ -545,7 +976,7 @@ describe('listModels — copied preset provider routing', () => {
     const models = await listModels(provider);
 
     expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(1);
-    expect(aiSdkGetFromApiMock.mock.calls[0][0]).toMatchObject({
+    expect(aiSdkGetFromApiMock.mock.calls[0]![0]).toMatchObject({
       url: 'https://models.github.ai/catalog/models',
     });
     expect(models.map((model) => model.apiModelId)).toEqual(['openai/gpt-4o']);
@@ -575,11 +1006,11 @@ describe('listModels — Radeon Cloud source header', () => {
     await listModels(radeonProvider);
     await listModels(otherProvider);
 
-    const radeonCall = aiSdkGetFromApiMock.mock.calls[0][0] as {
+    const radeonCall = aiSdkGetFromApiMock.mock.calls[0]![0] as {
       url: string;
       headers: Record<string, string>;
     };
-    const otherCall = aiSdkGetFromApiMock.mock.calls[1][0] as {
+    const otherCall = aiSdkGetFromApiMock.mock.calls[1]![0] as {
       url: string;
       headers: Record<string, string>;
     };
@@ -658,7 +1089,7 @@ describe('listModels — newApiFetcher endpoint types', () => {
 
     const models = await listModels(provider);
 
-    expect(models[0].endpointTypes).toEqual([ENDPOINT_TYPE.ANTHROPIC_MESSAGES]);
+    expect(models[0]!.endpointTypes).toEqual([ENDPOINT_TYPE.ANTHROPIC_MESSAGES]);
   });
 });
 
@@ -690,7 +1121,7 @@ describe('listModels — gatewayFetcher (Vercel AI Gateway /v3/ai/config)', () =
     const models = await listModels(makeGatewayProvider());
 
     expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(1);
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as {
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as {
       url: string;
       headers: Record<string, string>;
     };
@@ -698,9 +1129,9 @@ describe('listModels — gatewayFetcher (Vercel AI Gateway /v3/ai/config)', () =
     expect(call.headers['ai-gateway-protocol-version']).toBe('0.0.1');
 
     expect(models).toHaveLength(1);
-    expect(models[0].apiModelId).toBe('openai/gpt-4o');
-    expect(models[0].name).toBe('GPT-4o');
-    expect(models[0].ownedBy).toBe('openai');
+    expect(models[0]!.apiModelId).toBe('openai/gpt-4o');
+    expect(models[0]!.name).toBe('GPT-4o');
+    expect(models[0]!.ownedBy).toBe('openai');
   });
 
   it('dedups models returned with duplicate ids', async () => {
@@ -751,7 +1182,7 @@ describe('listModels — aiHubMixFetcher (configured base URL)', () => {
     const models = await listModels(provider);
 
     expect(aiSdkGetFromApiMock).toHaveBeenCalledTimes(1);
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as { url: string };
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as { url: string };
     expect(call.url).toBe('https://custom.example.com/api/v1/models');
     expect(models.map((m) => m.apiModelId)).toEqual(['qwen3.6-plus']);
   });
@@ -784,8 +1215,8 @@ describe('listModels — newApiFetcher endpoint-implied capabilities', () => {
     const models = await listModels(makeNewApiProvider());
 
     expect(models).toHaveLength(1);
-    expect(models[0].capabilities).toContain(MODEL_CAPABILITY.RERANK);
-    expect(models[0].endpointTypes).toEqual([
+    expect(models[0]!.capabilities).toContain(MODEL_CAPABILITY.RERANK);
+    expect(models[0]!.endpointTypes).toEqual([
       ENDPOINT_TYPE.JINA_RERANK,
       ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
     ]);
@@ -805,11 +1236,11 @@ describe('listModels — newApiFetcher endpoint-implied capabilities', () => {
 
     const models = await listModels(makeNewApiProvider());
 
-    expect(models[0].endpointTypes).toEqual([
+    expect(models[0]!.endpointTypes).toEqual([
       ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
       ENDPOINT_TYPE.JINA_RERANK,
     ]);
-    expect(models[0].capabilities).not.toContain(MODEL_CAPABILITY.RERANK);
+    expect(models[0]!.capabilities).not.toContain(MODEL_CAPABILITY.RERANK);
   });
 
   it('derives the capability for other capability-exclusive primary endpoints (image)', async () => {
@@ -826,8 +1257,8 @@ describe('listModels — newApiFetcher endpoint-implied capabilities', () => {
 
     const models = await listModels(makeNewApiProvider());
 
-    expect(models[0].capabilities).toContain(MODEL_CAPABILITY.IMAGE_GENERATION);
-    expect(models[0].endpointTypes).toEqual([
+    expect(models[0]!.capabilities).toContain(MODEL_CAPABILITY.IMAGE_GENERATION);
+    expect(models[0]!.endpointTypes).toEqual([
       ENDPOINT_TYPE.OPENAI_IMAGE_GENERATION,
       ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS,
     ]);
@@ -865,6 +1296,43 @@ describe('listModels — newApiFetcher endpoint-implied capabilities', () => {
         }),
       ]),
     );
+  });
+
+  it('normalizes colon aliases and recognizes a versioned embedding ID before generic chat routing', async () => {
+    aiSdkGetFromApiMock.mockResolvedValue({
+      value: {
+        data: [
+          {
+            id: 'vendor/text-embedding-v2',
+            supported_endpoint_types: ['OpenAI:Chat-Completions', ' OpenAI:Embeddings '],
+          },
+          {
+            id: 'chat-v2',
+            supported_endpoint_types: [
+              'openai:embeddings',
+              'anthropic:messages',
+              'gemini:generate-content',
+              'openai:responses',
+            ],
+          },
+        ],
+      },
+    });
+    expect(await listModels(makeNewApiProvider())).toMatchObject([
+      {
+        capabilities: [MODEL_CAPABILITY.EMBEDDING],
+        endpointTypes: [ENDPOINT_TYPE.OPENAI_EMBEDDINGS, ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS],
+      },
+      {
+        capabilities: [],
+        endpointTypes: [
+          ENDPOINT_TYPE.ANTHROPIC_MESSAGES,
+          ENDPOINT_TYPE.OPENAI_EMBEDDINGS,
+          ENDPOINT_TYPE.GOOGLE_GENERATE_CONTENT,
+          ENDPOINT_TYPE.OPENAI_RESPONSES,
+        ],
+      },
+    ]);
   });
 });
 
@@ -916,14 +1384,14 @@ describe('listModels — vertexFetcher (per-publisher pagination)', () => {
       ).toBe(true);
     }
     const firstHeaders = (
-      aiSdkGetFromApiMock.mock.calls[0][0] as { headers: Record<string, string> }
+      aiSdkGetFromApiMock.mock.calls[0]![0] as { headers: Record<string, string> }
     ).headers;
     expect(firstHeaders.Authorization).toBe('Bearer vertex-token');
 
     // Supported gemini model kept (deduped across publishers); the *-tts model filtered out.
     expect(models).toHaveLength(1);
-    expect(models[0].apiModelId).toBe('gemini-2.0-flash');
-    expect(models[0].ownedBy).toBe('google');
+    expect(models[0]!.apiModelId).toBe('gemini-2.0-flash');
+    expect(models[0]!.ownedBy).toBe('google');
   });
 
   it('rejects an invalid project URL before exchanging credentials', async () => {
@@ -971,8 +1439,8 @@ describe('listModels — vertexFetcher (per-publisher pagination)', () => {
     // Same MaaS model deduped across the per-publisher fan-out → a single entry.
     expect(models).toHaveLength(1);
     // Publisher-prefixed id (survives the bare-name support filter) is what the request sends.
-    expect(models[0].apiModelId).toBe('meta/llama-4-scout-17b-16e-instruct-maas');
-    expect(models[0].ownedBy).toBe('meta');
+    expect(models[0]!.apiModelId).toBe('meta/llama-4-scout-17b-16e-instruct-maas');
+    expect(models[0]!.ownedBy).toBe('meta');
   });
 
   it('preserves the publisher prefix for MaaS models published by Google', async () => {
@@ -987,8 +1455,8 @@ describe('listModels — vertexFetcher (per-publisher pagination)', () => {
     const models = await listModels(makeVertexProvider());
 
     expect(models).toHaveLength(1);
-    expect(models[0].apiModelId).toBe('google/gemma-4-26b-a4b-it-maas');
-    expect(models[0].ownedBy).toBe('google');
+    expect(models[0]!.apiModelId).toBe('google/gemma-4-26b-a4b-it-maas');
+    expect(models[0]!.ownedBy).toBe('google');
   });
 
   it('filters non-google publisher models that do not use the MaaS id format', async () => {
@@ -1064,7 +1532,7 @@ describe('listModels — jinaFetcher (strips jina-ai/ prefix)', () => {
 
     const models = await listModels(makeJinaProvider());
 
-    const call = aiSdkGetFromApiMock.mock.calls[0][0] as { url: string };
+    const call = aiSdkGetFromApiMock.mock.calls[0]![0] as { url: string };
     expect(call.url).toBe('https://api.jina.ai/v1/models');
     expect(models.map((m) => m.apiModelId)).toEqual([
       'jina-embeddings-v2-base-zh',

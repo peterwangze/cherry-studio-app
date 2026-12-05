@@ -1,8 +1,10 @@
+import { connectRelayStream } from '@cherrystudio/relay-client';
 import type { RemoteAuthorization } from '@cherrystudio/remote-protocol';
 import { loggerService } from '@logger';
 import { AppState } from 'react-native';
 
 import type { DesktopConnectionService } from '@/backend/data/services/DesktopConnectionService';
+import { HttpError } from '@/backend/services/http';
 import { DataApiErrorFactory, ErrorCode } from '@/shared/data/api/errors';
 import type { DesktopConnectionFailure } from '@/shared/data/api/schemas/desktopConnections';
 
@@ -20,6 +22,8 @@ import { openWebSocketStream } from '../remoteSocket';
 
 let mockDiscoveryReceive: (event: DiscoveryEvent) => void;
 
+jest.mock('@cherrystudio/relay-client', () => ({ connectRelayStream: jest.fn() }));
+jest.mock('../relaySocket', () => ({ createRelaySocket: jest.fn() }));
 jest.mock('@cherrystudio/remote-transport', () => ({}));
 jest.mock('../remoteSocket', () => ({ openWebSocketStream: jest.fn() }));
 jest.mock('../DesktopDiscovery', () => ({
@@ -46,6 +50,8 @@ const grants: RemoteAuthorization['grants'] = [{ domain: 'configuration', grantI
 const row = {
   id,
   name: 'Desktop',
+  alias: null,
+  relay: null,
   deviceId: 'device-1',
   desktopIdentity: '12D3KooWDesktop',
   learnedEndpoints: [] as { host: string; port: number; security: 'ws' | 'wss' }[],
@@ -59,6 +65,8 @@ const row = {
   updatedAt: 1,
 };
 const connection = {
+  alias: null,
+  defaultName: 'Desktop',
   configuredEndpoints: [],
   id,
   name: 'Desktop',
@@ -263,6 +271,32 @@ describe('DesktopConnectionRuntime', () => {
     store.getRow.mockRejectedValueOnce(failure);
     await expect(runtime.pair(pairing, signal())).rejects.toBe(failure);
     expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('saves a Relay-only v4 target only after approval, without requiring address sync', async () => {
+    const relay = { origin: 'https://relay.example.com', targetId: 'a'.repeat(64) };
+    jest.mocked(connectRelayStream).mockResolvedValue({ abort: jest.fn() } as never);
+    const approved = deferred<unknown>();
+    const session = createSession({
+      'pairing.claim': () => ({ claimId: 'claim', verificationCode: '123456', expiresAt: 'later' }),
+      'pairing.get': () => approved.promise,
+    });
+    connect.mockResolvedValue(session as never);
+    const pairingResult = runtime.pair(
+      { ...pairing, connectionId: undefined, v: 4, endpoints: [], relay },
+      signal(),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+    expect(store.savePair).not.toHaveBeenCalled();
+    approved.resolve({ status: 'approved', deviceId: row.deviceId, authorization: { grants } });
+    await expect(pairingResult).resolves.toMatchObject({ status: 'paired' });
+    expect(store.savePair).toHaveBeenCalledWith(
+      expect.objectContaining({ relay, desktopIdentity: row.desktopIdentity }),
+      false,
+      expect.any(AbortSignal),
+    );
+    expect(openWebSocketStream).not.toHaveBeenCalled();
+    expect(session.isOpen).toBe(false);
   });
 
   it.each([undefined, id])(
@@ -942,9 +976,14 @@ describe('DesktopConnectionRuntime', () => {
       providers: [{ action: 'add' as const, id: 'openai', models: [], name: 'OpenAI' }],
     };
     store.preview.mockResolvedValue(preview);
-    ensureModelRegistryReady.mockRejectedValueOnce(new Error('registry unavailable'));
+    ensureModelRegistryReady.mockRejectedValueOnce(
+      new HttpError('catalog timed out', { kind: 'timeout' }),
+    );
 
-    await expect(runtime.preview(id, signal())).rejects.toThrow('registry unavailable');
+    await expect(runtime.preview(id, signal())).rejects.toMatchObject({
+      details: { reason: 'catalog-unavailable' },
+    });
+    expect(ensureModelRegistryReady).toHaveBeenLastCalledWith(undefined);
     expect(store.import).not.toHaveBeenCalled();
 
     const entered = deferred<void>();
@@ -954,12 +993,13 @@ describe('DesktopConnectionRuntime', () => {
       await ready.promise;
     });
     let returned = false;
-    const request = runtime.preview(id, signal()).then((result) => {
+    const request = runtime.preview(id, signal(), true).then((result) => {
       returned = true;
       return result;
     });
     await entered.promise;
     expect(returned).toBe(false);
+    expect(ensureModelRegistryReady).toHaveBeenLastCalledWith({ force: true });
     ready.resolve();
     await expect(request).resolves.toEqual(preview);
   });

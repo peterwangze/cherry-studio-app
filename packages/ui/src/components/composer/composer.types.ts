@@ -79,13 +79,7 @@ export type ComposerPillProps = {
   testID?: string;
 };
 
-export type ComposerCollapsibleProps = {
-  /** Render `null` to collapse. The last non-empty frame stays up until the collapse lands. */
-  children?: ReactNode;
-  /** Applied to the measured content, not the clip — pass padding here and the row animates to include it. */
-  style?: StyleProp<ViewStyle>;
-  testID?: string;
-};
+export type { DisclosureContentProps as ComposerCollapsibleProps } from '../disclosure/disclosure-content';
 
 /**
  * The field's imperative half — what a caller needs to insert an entity the
@@ -95,8 +89,18 @@ export type ComposerCollapsibleProps = {
  */
 export type ComposerInputHandle = EnrichedMarkdownTextInputInstance;
 
+export type ComposerInputLinkPress = {
+  url: string;
+  pageX: number;
+  pageY: number;
+  width: number;
+  height: number;
+};
+
 export type ComposerInputProps = {
   autoFocus?: boolean;
+  /** Native edit-menu action available while Return submits. */
+  insertNewlineLabel?: string;
   /** Fills a bounded editing viewport while retaining native content measurement. */
   layout?: 'content' | 'fill';
   /**
@@ -108,11 +112,15 @@ export type ComposerInputProps = {
   onBlur?: () => void;
   onFocus?: () => void;
   onLayout?: (event: LayoutChangeEvent) => void;
+  onLinkPress?: (event: ComposerInputLinkPress) => void;
   /**
    * Every paste, not just the ones the composer could use — text arrives here
    * too, already handled by the field. Callers filter for what they want.
    */
   onPaste?: (payload: PasteEventPayload) => void;
+  /** Submit on keyboard Return, including hardware Return on iOS. */
+  submitOnReturn?: boolean;
+  onReturnSubmit?: (markdown: string) => void;
   placeholder?: string;
   /**
    * A ref object, not a callback ref — the underlying input only accepts the

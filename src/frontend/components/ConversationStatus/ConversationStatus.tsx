@@ -1,4 +1,5 @@
 import { Button } from '@cherrystudio/ui/components';
+import { cn } from '@cherrystudio/ui/utils';
 import { useTranslation } from 'react-i18next';
 import { Text, View } from 'react-native';
 
@@ -10,16 +11,22 @@ const CONNECTION_MESSAGES: Partial<
   'no-location': 'settings.desktopConnection.error.no-location',
   'discovery-unavailable': 'settings.desktopConnection.error.discovery-unavailable',
   unreachable: 'settings.desktopConnection.error.unreachable',
+  'relay-sign-in-required': 'settings.desktopConnection.error.relay-sign-in-required',
+  'relay-entitlement-required': 'settings.desktopConnection.error.relay-entitlement-required',
+  'relay-region-mismatch': 'settings.desktopConnection.error.relay-region-mismatch',
+  'relay-unavailable': 'settings.desktopConnection.error.relay-unavailable',
 };
 
 /** Source presentation only; action admission is checked by each bound action. */
 export function ConversationStatus({
   availability,
+  className,
   onRepair,
   onOpenDeviceSettings,
   onReconnect,
 }: {
   availability: Availability;
+  className?: string;
   onRepair(): void;
   onOpenDeviceSettings?: () => void;
   onReconnect?: () => void;
@@ -31,7 +38,7 @@ export function ConversationStatus({
   const openDeviceSettings =
     onOpenDeviceSettings && (connectionMessage || availability.reason === 'offline');
   return (
-    <View className="flex-row items-center gap-2 px-4 py-2">
+    <View className={cn('flex-row items-center gap-2 px-4 py-2', className)}>
       <Text className="flex-1 text-sm text-muted-foreground">
         {t(
           connectionMessage ??

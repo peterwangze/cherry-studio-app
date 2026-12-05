@@ -8,6 +8,7 @@ import {
   type ComposerActionsContextValue,
   ComposerStateContext,
   type ComposerStateContextValue,
+  ComposerValueContext,
 } from '../hooks/use-composer-context';
 import { surfaceRadius, surfaceStyle } from '../utils/composer-layout';
 import { ComposerAction } from './composer-action';
@@ -26,7 +27,6 @@ import {
 } from './composer-expansion';
 import { ComposerInput } from './composer-input';
 import { ComposerPill } from './composer-pill';
-import { ComposerPopover } from './composer-popover';
 import { ComposerSend } from './composer-send';
 import { ComposerToolbar } from './composer-toolbar';
 import { MorphMenu } from './morph-menu';
@@ -63,14 +63,14 @@ function ComposerRoot({
   value,
 }: ComposerProps) {
   const isExpansionPresented = useComposerExpansion()?.state.isPresented ?? false;
+  const resolvedCanSend = canSend ?? value.trim().length > 0;
   const state = useMemo<ComposerStateContextValue>(
     () => ({
-      canSend: canSend ?? value.trim().length > 0,
+      canSend: resolvedCanSend,
       labels: labels ? { ...defaultLabels, ...labels } : defaultLabels,
       streaming,
-      value,
     }),
-    [canSend, labels, streaming, value],
+    [labels, resolvedCanSend, streaming],
   );
 
   // Split from the state on purpose: this half only changes when the caller's
@@ -90,28 +90,32 @@ function ComposerRoot({
     <View style={style} testID={testID}>
       <SurfaceFrame
         className={
-          isExpansionPresented ? 'bg-popover' : 'bg-card ios:shadow-field android:shadow-sm'
+          isExpansionPresented
+            ? 'bg-popover'
+            : 'border border-border bg-card ios:shadow-field android:shadow-sm'
         }
         cornerRadius={surfaceRadius}
         style={surfaceStyle}
       >
         <ComposerExpansionBackground />
-        <ComposerStateContext value={state}>
-          <ComposerActionsContext value={actions}>
-            {children ?? (
-              <>
-                <ComposerInput
-                  autoFocus={autoFocus}
-                  placeholder={placeholder}
-                  testID={testID ? `${testID}-input` : undefined}
-                />
-                <ComposerToolbar>
-                  <ComposerSend testID={testID ? `${testID}-send` : undefined} />
-                </ComposerToolbar>
-              </>
-            )}
-          </ComposerActionsContext>
-        </ComposerStateContext>
+        <ComposerValueContext value={value}>
+          <ComposerStateContext value={state}>
+            <ComposerActionsContext value={actions}>
+              {children ?? (
+                <>
+                  <ComposerInput
+                    autoFocus={autoFocus}
+                    placeholder={placeholder}
+                    testID={testID ? `${testID}-input` : undefined}
+                  />
+                  <ComposerToolbar>
+                    <ComposerSend testID={testID ? `${testID}-send` : undefined} />
+                  </ComposerToolbar>
+                </>
+              )}
+            </ComposerActionsContext>
+          </ComposerStateContext>
+        </ComposerValueContext>
       </SurfaceFrame>
     </View>
   );
@@ -131,7 +135,6 @@ export const Composer = Object.assign(ComposerRoot, {
   Input: ComposerInput,
   Menu: MorphMenu,
   Pill: ComposerPill,
-  Popover: ComposerPopover,
   Send: ComposerSend,
   Toolbar: ComposerToolbar,
 });

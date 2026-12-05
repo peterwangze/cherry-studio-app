@@ -3,10 +3,9 @@ import BellIcon from '@cherrystudio/app-icons/icons/bell';
 import CloudIcon from '@cherrystudio/app-icons/icons/cloud';
 import DatabaseIcon from '@cherrystudio/app-icons/icons/database';
 import InfoIcon from '@cherrystudio/app-icons/icons/info';
+import ListChecksIcon from '@cherrystudio/app-icons/icons/list-checks';
 import LockIcon from '@cherrystudio/app-icons/icons/lock';
-import MessageSquareTextIcon from '@cherrystudio/app-icons/icons/message-square-text';
 import MicIcon from '@cherrystudio/app-icons/icons/mic';
-import NetworkIcon from '@cherrystudio/app-icons/icons/network';
 import PackageIcon from '@cherrystudio/app-icons/icons/package';
 import Settings2Icon from '@cherrystudio/app-icons/icons/settings-2';
 import ShieldIcon from '@cherrystudio/app-icons/icons/shield';
@@ -17,23 +16,41 @@ import { useTranslation } from 'react-i18next';
 import { Platform, ScrollView, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { accountSignInHref, organizationLabel, useAccount } from '@/frontend/appShell/account';
 import { RouteHeader } from '@/frontend/appShell/header';
+import { useSpeechPlaybackInset } from '@/frontend/appShell/speechPlayback';
+import { CapabilityLabel } from '@/frontend/components/Policy';
 import { usePreference } from '@/frontend/data/hooks';
 
 import { ProfileHero } from './components/ProfileHero';
 import { useProviderListNavigation } from './provider';
+
+const SETTINGS_BOTTOM_PADDING = 24;
 
 export default function SettingsScreen() {
   const { t } = useTranslation();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const [userName] = usePreference('app.user.name');
+  const { state: account } = useAccount();
+  const organization = organizationLabel(account);
+  const accountDetail = organization
+    ? { label: organization.label, icon: organization.kind }
+    : account.isSignedIn
+      ? { label: account.name || account.maskedIdentifier || t('account.signedIn') }
+      : account.isEnterprise
+        ? { label: t('account.enterprise') }
+        : undefined;
   const { openProviderList, prepareProviderList } = useProviderListNavigation();
+  const speechInset = useSpeechPlaybackInset();
 
   const openProfileSettings = useCallback(() => {
     router.push('/settings/profile');
   }, [router]);
-  const contentContainerStyle = useMemo(() => ({ paddingBottom: insets.bottom }), [insets.bottom]);
+  const contentContainerStyle = useMemo(
+    () => ({ paddingBottom: insets.bottom + SETTINGS_BOTTOM_PADDING, paddingTop: speechInset }),
+    [insets.bottom, speechInset],
+  );
 
   return (
     <View className="flex-1">
@@ -44,17 +61,38 @@ export default function SettingsScreen() {
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
       >
-        <ProfileHero onPress={openProfileSettings} userName={userName} />
+        <ProfileHero
+          detail={accountDetail}
+          onPress={openProfileSettings}
+          onSignIn={
+            account.isSignedIn || account.isEnterprise
+              ? undefined
+              : () => router.push(accountSignInHref('/settings'))
+          }
+          userName={userName}
+        />
         <View className="gap-6 px-4 pt-2">
           <Section>
             <Section.Item
-              label={t('settings.items.modelService')}
+              accessibilityLabel={t('settings.items.modelService')}
+              label={
+                <CapabilityLabel
+                  capability="providerSettings"
+                  label={t('settings.items.modelService')}
+                />
+              }
               leading={<CloudIcon className="size-4 text-foreground" />}
               onPress={openProviderList}
               onPressIn={prepareProviderList}
             />
             <Section.Item
-              label={t('settings.items.defaultModel')}
+              accessibilityLabel={t('settings.items.defaultModel')}
+              label={
+                <CapabilityLabel
+                  capability="modelSettings"
+                  label={t('settings.items.defaultModel')}
+                />
+              }
               leading={<PackageIcon className="size-4 text-foreground" />}
               onPress={() => router.push('/settings/model')}
             />
@@ -80,7 +118,7 @@ export default function SettingsScreen() {
             />
             <Section.Item
               label={t('settings.items.presetMessages')}
-              leading={<MessageSquareTextIcon className="size-4 text-foreground" />}
+              leading={<ListChecksIcon className="size-4 text-foreground" />}
               onPress={() => router.push('/settings/preset-messages')}
               testID="settings-preset-messages"
             />
@@ -95,11 +133,6 @@ export default function SettingsScreen() {
               label={t('settings.items.permissions')}
               leading={<LockIcon className="size-4 text-foreground" />}
               onPress={() => router.push('/settings/permissions')}
-            />
-            <Section.Item
-              label={t('settings.items.deviceConnections')}
-              leading={<NetworkIcon className="size-4 text-foreground" />}
-              onPress={() => router.push('/settings/device-connections')}
             />
           </Section>
           <Section>

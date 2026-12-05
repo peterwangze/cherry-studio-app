@@ -6,6 +6,7 @@ import { ToolPartRenderer } from '../ToolPartRenderer';
 import type { ToolMessagePart } from '../toolPartState';
 
 jest.mock('../AgentManagementToolPart', () => mockCreateToolPart('AgentManagementToolPart'));
+jest.mock('../DesktopTaskPipPart', () => mockCreateToolPart('DesktopTaskPipPart'));
 jest.mock('../GenericToolPart', () => mockCreateToolPart('GenericToolPart'));
 jest.mock('../FileToolContent', () => mockCreateToolPart('FileToolContent'));
 jest.mock('../EditFileToolPart', () => ({
@@ -29,6 +30,7 @@ jest.mock('../RunJsToolPart', () => ({
   isRunJsToolPart: (part: ToolMessagePart) => mockGetToolName(part) === 'run_js',
 }));
 jest.mock('../SkillToolPart', () => mockCreateToolPart('SkillToolPart'));
+jest.mock('../SshToolPart', () => mockCreateToolPart('SshToolPart'));
 jest.mock('../TranscribeAudioToolPart', () => mockCreateToolPart('TranscribeAudioToolPart'));
 jest.mock('../../PendingImagePart', () => mockCreateToolPart('PendingImagePart'));
 jest.mock('../UserQuestionPart', () => mockCreateToolPart('UserQuestionPart'));
@@ -48,6 +50,7 @@ describe('ToolPartRenderer', () => {
     ['read_file', 'ReadFileToolPart'],
     ['write_file', 'WriteFileToolPart'],
     ['run_js', 'RunJsToolPart'],
+    ['ssh_execute', 'SshToolPart'],
     ['transcribe_audio', 'TranscribeAudioToolPart'],
     ['ask_user_question', 'UserQuestionPart'],
     ['agent_create', 'AgentManagementToolPart'],
@@ -64,6 +67,19 @@ describe('ToolPartRenderer', () => {
     });
 
     expect(renderer?.root.findByType(expectedType).props.part).toBe(part);
+  });
+
+  it('routes a built-in desktop dispatch to its task card', () => {
+    const part: ToolMessagePart = {
+      ...makeToolPart('desktop_dispatch_alias'),
+      toolRef: { source: 'builtin', capabilityId: 'desktop_dispatch_task' },
+    };
+    let renderer: ReactTestRenderer | undefined;
+    act(() => {
+      renderer = create(<ToolPartRenderer part={part} />);
+    });
+
+    expect(renderer?.root.findByType('DesktopTaskPipPart').props.part).toBe(part);
   });
 
   it('holds a running image generation at the requested shape', () => {

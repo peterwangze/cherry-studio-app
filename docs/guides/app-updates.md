@@ -1,8 +1,8 @@
 # Application Updates
 
 Cherry Mobile uses `expo-updates` and EAS Update for compatible JavaScript and ordinary asset
-changes on iOS, Google Play, and the public APK distributed through GitHub/GitCode. Existing
-installations must first install a new native package containing this client. Development and
+changes on iOS, Google Play, domestic Android stores, and the public APK distributed through
+GitHub/GitCode. Existing installations must first install a new native package containing this client. Development and
 Storybook disable automatic OTA updates and continue using Metro.
 
 ## Startup And Compatibility
@@ -46,6 +46,7 @@ OTA publication must comply with store review rules and cannot bypass review req
 | `preview`, Android/iOS | `preview` | `preview` | Disabled |
 | `production`, Android | `production-apk` | `production` | Enabled |
 | `production-google-play`, Android | `production-google-play` | `production` | Disabled |
+| `production-domestic-stores`, Android | `production-domestic-stores` | `production` | Disabled |
 | `production`, iOS | `production-ios` | `production` | Disabled |
 | `development` / `development-simulator` | None | `development` | Opt-in flag |
 
@@ -53,7 +54,10 @@ Platform-specific channels in `eas.json` preserve existing build profile names a
 workflows. GitHub and GitCode distribute the same APK and use `production-apk`. Channels separate
 distribution configuration; matching runtime versions additionally enforce native compatibility.
 
-The shared package-update infrastructure handles GitCode APK upgrades and store update actions.
+APK checks use the cached network region: `GLOBAL` selects GitHub; `CN` or unknown selects GitCode.
+On iOS, StoreKit supplies the current App Store storefront for Apple's release lookup. Without a
+storefront, the check reports unavailable rather than guessing from the network or device settings.
+Store update channels remain tied to the installed distribution.
 Its APK strategy compares the installed
 version from `expo-application`, rather than an OTA manifest's version, and packaged builds enable
 APK downloads only on the native channel `production-apk`, which an OTA cannot change. A development client
@@ -63,7 +67,7 @@ the native version/build. See the [APK update service](../../src/backend/service
 ## One-Time Setup
 
 Use the existing Expo project, authentication, and EAS environments in
-[Cloud Releases](./cloud-releases.md), with the pinned release CLI version, currently `24.4.2`.
+[Native Releases](./cloud-releases.md), with the pinned release CLI version, currently `27.11.0`.
 The OTA Update workflow uses the existing `EXPO_TOKEN` Actions secret.
 
 Run `eas channel:list`, then create any missing channels and their same-named branches:
@@ -72,23 +76,28 @@ Run `eas channel:list`, then create any missing channels and their same-named br
 eas channel:create preview
 eas channel:create production-apk
 eas channel:create production-google-play
+eas channel:create production-domestic-stores
 eas channel:create production-ios
 ```
 
-Keep `PROFILE`, `APK_UPDATES_ENABLED`, `ANDROID_COMPRESS_NATIVE_LIBS`, and
+Keep `PROFILE`, `APK_UPDATES_ENABLED`, `DOMESTIC_STORES_ENABLED`, `ANDROID_COMPRESS_NATIVE_LIBS`, and
 `EXPO_PUBLIC_STORYBOOK_ENABLED` out of shared EAS environments; remote variables can otherwise
 override publication configuration. Build profiles in `eas.json` own `PROFILE` and
 `ANDROID_COMPRESS_NATIVE_LIBS`. `APK_UPDATES_ENABLED` additionally controls native APK installation permission: the APK build
-profile enables it and Play disables it. It remains an opt-in development switch at build and Metro
-time. `EXPO_PUBLIC_STORYBOOK_ENABLED` is a local development switch. Packaged apps route update
+profile enables it and Play/domestic store profiles disable it. It remains an opt-in development
+switch at build and Metro time. `DOMESTIC_STORES_ENABLED` is enabled only by the domestic Android
+profile and is forwarded unchanged by the OTA target resolver. Native SDK selection must not use
+the worker-only `EAS_BUILD_PROFILE`, which is absent during build submission and OTA fingerprinting.
+`EXPO_PUBLIC_STORYBOOK_ENABLED` is a local development switch. Packaged apps route update
 actions using the embedded native channel.
 Other service settings and credentials still come from the selected environment. Client/config
 values must be readable during both builds and updates; Secret-only values cannot be read by
 EAS Update.
 
-Release channels receive updates only on packages from the tag
-[release workflow](./cloud-releases.md): EAS records their runtime versions, and the publication
-check requires one. Locally built production packages are not recorded and cannot pass it. A development client also needs
+The native [release workflow](./cloud-releases.md) builds on Mac Studio. The OTA publication
+check still queries finished EAS cloud build records by platform, channel and runtime. A runtime
+introduced only by a Mac Studio build has no matching cloud record and the check stops publication.
+A development client also needs
 rebuilding after adding these native dependencies. Account configuration, native builds,
 publication, and device acceptance are separate explicitly authorized actions.
 
@@ -107,9 +116,17 @@ JavaScript-only fixes between tags; branch pushes and tags never publish updates
    git push -u origin hotfix/v0.3.0-ota
    ```
 
-   Optionally run `pnpm update:check apk` (or `google-play`, `ios`) on the branch first.
+   Optionally run `pnpm update:check apk` (or `google-play`, `domestic-stores`, `ios`) on the branch
+   first.
 3. In GitHub Actions, run [OTA Update](../../.github/workflows/ota-update.yml) with the branch as
    `ref`, the targets (`all` by default), and a message.
+
+`all` includes `apk`, `google-play`, `domestic-stores`, and `ios`. Every selected channel must have
+a finished EAS build with the same runtime before anything publishes. Until the domestic channel
+has its first compatible build, select an existing target explicitly; `all` fails the receiving-build
+check. The native tag workflow currently skips domestic builds. Adding native vendor integrations
+requires a [native release](./cloud-releases.md#domestic-android-stores) before publishing compatible
+JavaScript-only fixes to that channel.
 
 The workflow pins the commit, then:
 
@@ -157,11 +174,12 @@ here. Evaluate it separately; do not claim a fixed reduction percentage.
 
 ## Acceptance
 
-Before the first production publish, cover newly built eligible clients on iOS, Google Play, and
-public APK:
+Before the first production publish, cover newly built eligible clients on iOS, Google Play,
+domestic Android stores, and public APK:
 
 - Download and activation on the subsequent launch, including offline and interrupted downloads.
-- Channel/runtime isolation; Play remains unable to open APK downloads even with an enabled OTA flag.
+- Channel/runtime isolation; Play and domestic store clients remain unable to open APK downloads
+  even with an enabled OTA flag.
 - No active-chat reload, and retained drafts/history through an update.
 - Native version/build display, diagnostic update ID/channel/runtime/embedded-launch status, and
   Sentry source-map matching for the exact published export.
@@ -171,6 +189,9 @@ public APK:
 Source regressions cover installed-version comparisons and distribution gates. Native activation,
 fingerprint parity, and measured savings require authorized builds and device/server
 checks; source changes and lint do not establish these outcomes.
+
+Domestic store checks use vendor client queries or the existing GitCode query as described in
+[Domestic Android Store Updates](./domestic-store-updates.md).
 
 ## References
 

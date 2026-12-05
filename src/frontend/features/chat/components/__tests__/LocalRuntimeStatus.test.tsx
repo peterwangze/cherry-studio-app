@@ -1,23 +1,56 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
+import { AgentProtocolError } from '@/shared/contracts/agent';
+
 import type { AgentSessionChatState } from '../../runtime/AgentSessionChatClient';
 import { LocalRuntimeStatus } from '../LocalRuntimeStatus';
 
 let mockState: AgentSessionChatState;
+let mockPrimaryAction: unknown;
+let mockStateVersion = 0;
+const mockStateListeners = new Set<() => void>();
 jest.mock('../../runtime', () => ({
   useAgentChatClient: () => ({ client: { refresh: jest.fn() } }),
+  useAgentRuntimeStatus: () => {
+    const { useSyncExternalStore } = jest.requireActual<typeof import('react')>('react');
+    useSyncExternalStore(
+      (listener: () => void) => {
+        mockStateListeners.add(listener);
+        return () => mockStateListeners.delete(listener);
+      },
+      () => mockStateVersion,
+    );
+    return {
+      status: mockState.status,
+      error: mockState.error,
+      isRetrying:
+        mockState.activeTurn?.status === 'running' && mockState.activeTurn.isRetrying === true,
+      isPaused:
+        mockState.activeTurn?.status === 'running' && mockState.activeTurn.isPaused === true,
+      contextStatus: mockState.contextStatus,
+    };
+  },
   useAgentSessionState: () => mockState,
 }));
 jest.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 jest.mock('@cherrystudio/ui/components', () => {
   const { Text } = jest.requireActual('react-native');
-  return { ContentState: { Error: ({ title }: { title: string }) => <Text>{title}</Text> } };
+  return {
+    ContentState: {
+      Error: ({ title, primaryAction }: { title: string; primaryAction?: unknown }) => {
+        mockPrimaryAction = primaryAction;
+        return <Text>{title}</Text>;
+      },
+    },
+  };
 });
 
 let renderer: ReactTestRenderer | undefined;
 
 async function render() {
   await act(async () => {
+    mockStateVersion += 1;
+    mockStateListeners.forEach((listener) => listener());
     const tree = <LocalRuntimeStatus sessionId="session" />;
     if (renderer) renderer.update(tree);
     else renderer = create(tree);
@@ -25,6 +58,7 @@ async function render() {
 }
 
 beforeEach(() => {
+  mockPrimaryAction = undefined;
   mockState = {
     activeTurn: null,
     queuedInputs: [],
@@ -89,6 +123,36 @@ test('runtime recovery replaces transient notices', async () => {
   await render();
   expect(text()).toContain('chat.runtime.failed');
   expect(text()).not.toContain('chat.runtime.retrying');
+  expect(mockPrimaryAction).toBeDefined();
+});
+
+test('explains isolated session data without offering an ineffective refresh loop', async () => {
+  mockState.status = 'error';
+  mockState.error = new AgentProtocolError({
+    code: 'SESSION_RECOVERY_FAILED',
+    message: 'private validation details',
+    retryable: false,
+  });
+
+  await render();
+
+  expect(text()).toContain('chat.runtime.sessionRecoveryFailed');
+  expect(text()).not.toContain('private validation details');
+  expect(mockPrimaryAction).toBeUndefined();
+});
+
+test('shows existing inline status without a retry action after automatic recovery fails', async () => {
+  mockState.status = 'error';
+  mockState.error = new AgentProtocolError({
+    code: 'EXECUTION_UNAVAILABLE',
+    message: 'private storage details',
+    retryable: false,
+  });
+
+  await render();
+
+  expect(text()).toContain('chat.runtime.sessionUnavailable');
+  expect(mockPrimaryAction).toBeUndefined();
 });
 
 test('a paused execution takes precedence over retry and compaction until it resumes', async () => {

@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "3066cbc7-b2af-4e85-b73e-826e67f7c894",
+  "id": "444f8f5c-2275-45c2-89bc-7a2d0ae83fe5",
   "prevId": "9b4246bb-1c49-4c6b-a5c2-f2e1e2f19751",
   "tables": {
     "app_state": {
@@ -127,23 +127,17 @@
       "indexes": {
         "fe_created_at_idx": {
           "name": "fe_created_at_idx",
-          "columns": [
-            "created_at"
-          ],
+          "columns": ["created_at"],
           "isUnique": false
         },
         "fe_deleted_at_idx": {
           "name": "fe_deleted_at_idx",
-          "columns": [
-            "deleted_at"
-          ],
+          "columns": ["deleted_at"],
           "isUnique": false
         },
         "fe_library_file_idx": {
           "name": "fe_library_file_idx",
-          "columns": [
-            "library_file_id"
-          ],
+          "columns": ["library_file_id"],
           "isUnique": false
         }
       },
@@ -152,12 +146,8 @@
           "name": "file_entry_library_file_id_library_file_id_fk",
           "tableFrom": "file_entry",
           "tableTo": "library_file",
-          "columnsFrom": [
-            "library_file_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["library_file_id"],
+          "columnsTo": ["id"],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -210,10 +200,7 @@
       "foreignKeys": {},
       "compositePrimaryKeys": {
         "preference_scope_key_pk": {
-          "columns": [
-            "scope",
-            "key"
-          ],
+          "columns": ["scope", "key"],
           "name": "preference_scope_key_pk"
         }
       },
@@ -315,16 +302,12 @@
       "indexes": {
         "agent_created_at_idx": {
           "name": "agent_created_at_idx",
-          "columns": [
-            "created_at"
-          ],
+          "columns": ["created_at"],
           "isUnique": false
         },
         "agent_order_key_idx": {
           "name": "agent_order_key_idx",
-          "columns": [
-            "order_key"
-          ],
+          "columns": ["order_key"],
           "isUnique": false
         }
       },
@@ -333,12 +316,8 @@
           "name": "agent_model_user_model_id_fk",
           "tableFrom": "agent",
           "tableTo": "user_model",
-          "columnsFrom": [
-            "model"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["model"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -469,23 +448,17 @@
       "indexes": {
         "agent_global_skill_folder_name_unique": {
           "name": "agent_global_skill_folder_name_unique",
-          "columns": [
-            "folder_name"
-          ],
+          "columns": ["folder_name"],
           "isUnique": true
         },
         "agent_global_skill_source_idx": {
           "name": "agent_global_skill_source_idx",
-          "columns": [
-            "source"
-          ],
+          "columns": ["source"],
           "isUnique": false
         },
         "agent_global_skill_is_enabled_idx": {
           "name": "agent_global_skill_is_enabled_idx",
-          "columns": [
-            "is_enabled"
-          ],
+          "columns": ["is_enabled"],
           "isUnique": false
         }
       },
@@ -537,16 +510,12 @@
       "indexes": {
         "agent_skill_agent_id_idx": {
           "name": "agent_skill_agent_id_idx",
-          "columns": [
-            "agent_id"
-          ],
+          "columns": ["agent_id"],
           "isUnique": false
         },
         "agent_skill_skill_id_idx": {
           "name": "agent_skill_skill_id_idx",
-          "columns": [
-            "skill_id"
-          ],
+          "columns": ["skill_id"],
           "isUnique": false
         }
       },
@@ -555,12 +524,8 @@
           "name": "agent_skill_agent_id_agent_id_fk",
           "tableFrom": "agent_skill",
           "tableTo": "agent",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["agent_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -568,22 +533,15 @@
           "name": "agent_skill_skill_id_agent_global_skill_id_fk",
           "tableFrom": "agent_skill",
           "tableTo": "agent_global_skill",
-          "columnsFrom": [
-            "skill_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["skill_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
         "agent_skill_agent_id_skill_id_pk": {
-          "columns": [
-            "agent_id",
-            "skill_id"
-          ],
+          "columns": ["agent_id", "skill_id"],
           "name": "agent_skill_agent_id_skill_id_pk"
         }
       },
@@ -669,34 +627,23 @@
       "indexes": {
         "agent_tool_binding_agent_id_idx": {
           "name": "agent_tool_binding_agent_id_idx",
-          "columns": [
-            "agent_id"
-          ],
+          "columns": ["agent_id"],
           "isUnique": false
         },
         "agent_tool_binding_mcp_server_id_idx": {
           "name": "agent_tool_binding_mcp_server_id_idx",
-          "columns": [
-            "mcp_server_id"
-          ],
+          "columns": ["mcp_server_id"],
           "isUnique": false
         },
         "agent_tool_binding_mcp_server_default_uniq": {
           "name": "agent_tool_binding_mcp_server_default_uniq",
-          "columns": [
-            "agent_id",
-            "mcp_server_id"
-          ],
+          "columns": ["agent_id", "mcp_server_id"],
           "isUnique": true,
           "where": "\"agent_tool_binding\".\"raw_tool_name\" IS NULL"
         },
         "agent_tool_binding_mcp_tool_uniq": {
           "name": "agent_tool_binding_mcp_tool_uniq",
-          "columns": [
-            "agent_id",
-            "mcp_server_id",
-            "raw_tool_name"
-          ],
+          "columns": ["agent_id", "mcp_server_id", "raw_tool_name"],
           "isUnique": true,
           "where": "\"agent_tool_binding\".\"raw_tool_name\" IS NOT NULL"
         }
@@ -706,12 +653,8 @@
           "name": "agent_tool_binding_agent_id_agent_id_fk",
           "tableFrom": "agent_tool_binding",
           "tableTo": "agent",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["agent_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -823,16 +766,17 @@
       "indexes": {
         "agent_session_agent_id_idx": {
           "name": "agent_session_agent_id_idx",
-          "columns": [
-            "agent_id"
-          ],
+          "columns": ["agent_id"],
           "isUnique": false
         },
         "agent_session_last_activity_at_idx": {
           "name": "agent_session_last_activity_at_idx",
-          "columns": [
-            "last_activity_at"
-          ],
+          "columns": ["last_activity_at"],
+          "isUnique": false
+        },
+        "agent_session_forked_from_created_id_idx": {
+          "name": "agent_session_forked_from_created_id_idx",
+          "columns": ["forked_from_session_id", "created_at", "id"],
           "isUnique": false
         }
       },
@@ -841,12 +785,8 @@
           "name": "agent_session_agent_id_agent_id_fk",
           "tableFrom": "agent_session",
           "tableTo": "agent",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["agent_id"],
+          "columnsTo": ["id"],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -854,12 +794,8 @@
           "name": "agent_session_workspace_folder_id_file_folder_id_fk",
           "tableFrom": "agent_session",
           "tableTo": "file_folder",
-          "columnsFrom": [
-            "workspace_folder_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["workspace_folder_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         },
@@ -867,12 +803,8 @@
           "name": "agent_session_forked_from_session_id_agent_session_id_fk",
           "tableFrom": "agent_session",
           "tableTo": "agent_session",
-          "columnsFrom": [
-            "forked_from_session_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["forked_from_session_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -1009,47 +941,32 @@
       "indexes": {
         "agent_session_message_session_created_idx": {
           "name": "agent_session_message_session_created_idx",
-          "columns": [
-            "session_id",
-            "created_at"
-          ],
+          "columns": ["session_id", "created_at"],
           "isUnique": false
         },
         "agent_session_message_created_id_idx": {
           "name": "agent_session_message_created_id_idx",
-          "columns": [
-            "created_at",
-            "id"
-          ],
+          "columns": ["created_at", "id"],
           "isUnique": false
         },
         "agent_session_message_turn_id_idx": {
           "name": "agent_session_message_turn_id_idx",
-          "columns": [
-            "turn_id"
-          ],
+          "columns": ["turn_id"],
           "isUnique": false
         },
         "agent_session_message_parent_id_idx": {
           "name": "agent_session_message_parent_id_idx",
-          "columns": [
-            "parent_id",
-            "session_id"
-          ],
+          "columns": ["parent_id", "session_id"],
           "isUnique": false
         },
         "agent_session_message_status_idx": {
           "name": "agent_session_message_status_idx",
-          "columns": [
-            "status"
-          ],
+          "columns": ["status"],
           "isUnique": false
         },
         "agent_session_message_fts_rowid_uniq": {
           "name": "agent_session_message_fts_rowid_uniq",
-          "columns": [
-            "fts_rowid"
-          ],
+          "columns": ["fts_rowid"],
           "isUnique": true
         }
       },
@@ -1058,12 +975,8 @@
           "name": "agent_session_message_session_id_agent_session_id_fk",
           "tableFrom": "agent_session_message",
           "tableTo": "agent_session",
-          "columnsFrom": [
-            "session_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["session_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -1071,12 +984,8 @@
           "name": "agent_session_message_parent_id_agent_session_message_id_fk",
           "tableFrom": "agent_session_message",
           "tableTo": "agent_session_message",
-          "columnsFrom": [
-            "parent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["parent_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -1084,12 +993,8 @@
           "name": "agent_session_message_model_id_user_model_id_fk",
           "tableFrom": "agent_session_message",
           "tableTo": "user_model",
-          "columnsFrom": [
-            "model_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["model_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -1373,58 +1278,37 @@
       "indexes": {
         "ai_usage_record_request_id_idx": {
           "name": "ai_usage_record_request_id_idx",
-          "columns": [
-            "request_id"
-          ],
+          "columns": ["request_id"],
           "isUnique": true
         },
         "ai_usage_record_created_at_idx": {
           "name": "ai_usage_record_created_at_idx",
-          "columns": [
-            "created_at"
-          ],
+          "columns": ["created_at"],
           "isUnique": false
         },
         "ai_usage_record_message_created_idx": {
           "name": "ai_usage_record_message_created_idx",
-          "columns": [
-            "message_kind",
-            "message_id",
-            "created_at"
-          ],
+          "columns": ["message_kind", "message_id", "created_at"],
           "isUnique": false
         },
         "ai_usage_record_provider_created_idx": {
           "name": "ai_usage_record_provider_created_idx",
-          "columns": [
-            "provider_id",
-            "created_at"
-          ],
+          "columns": ["provider_id", "created_at"],
           "isUnique": false
         },
         "ai_usage_record_model_created_idx": {
           "name": "ai_usage_record_model_created_idx",
-          "columns": [
-            "model_id",
-            "created_at"
-          ],
+          "columns": ["model_id", "created_at"],
           "isUnique": false
         },
         "ai_usage_record_api_key_created_idx": {
           "name": "ai_usage_record_api_key_created_idx",
-          "columns": [
-            "api_key_id",
-            "created_at"
-          ],
+          "columns": ["api_key_id", "created_at"],
           "isUnique": false
         },
         "ai_usage_record_source_created_idx": {
           "name": "ai_usage_record_source_created_idx",
-          "columns": [
-            "source_type",
-            "source_id",
-            "created_at"
-          ],
+          "columns": ["source_type", "source_id", "created_at"],
           "isUnique": false
         }
       },
@@ -1751,32 +1635,22 @@
       "indexes": {
         "job_queue_status_scheduled_at_idx": {
           "name": "job_queue_status_scheduled_at_idx",
-          "columns": [
-            "queue",
-            "status",
-            "scheduled_at"
-          ],
+          "columns": ["queue", "status", "scheduled_at"],
           "isUnique": false
         },
         "job_status_idx": {
           "name": "job_status_idx",
-          "columns": [
-            "status"
-          ],
+          "columns": ["status"],
           "isUnique": false
         },
         "job_parent_id_idx": {
           "name": "job_parent_id_idx",
-          "columns": [
-            "parent_id"
-          ],
+          "columns": ["parent_id"],
           "isUnique": false
         },
         "job_idempotency_key_partial_uq": {
           "name": "job_idempotency_key_partial_uq",
-          "columns": [
-            "idempotency_key"
-          ],
+          "columns": ["idempotency_key"],
           "isUnique": true,
           "where": "\"job\".\"idempotency_key\" IS NOT NULL AND \"job\".\"status\" NOT IN ('completed','failed','cancelled')"
         }
@@ -1786,12 +1660,8 @@
           "name": "job_parent_id_job_id_fk",
           "tableFrom": "job",
           "tableTo": "job",
-          "columnsFrom": [
-            "parent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["parent_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -1899,16 +1769,12 @@
       "indexes": {
         "mcp_server_is_active_idx": {
           "name": "mcp_server_is_active_idx",
-          "columns": [
-            "is_active"
-          ],
+          "columns": ["is_active"],
           "isUnique": false
         },
         "mcp_server_builtin_idx": {
           "name": "mcp_server_builtin_idx",
-          "columns": [
-            "builtin_id"
-          ],
+          "columns": ["builtin_id"],
           "isUnique": true
         }
       },
@@ -1917,12 +1783,8 @@
           "name": "mcp_server_authorization_id_plugin_authorization_id_fk",
           "tableFrom": "mcp_server",
           "tableTo": "plugin_authorization",
-          "columnsFrom": [
-            "authorization_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["authorization_id"],
+          "columnsTo": ["id"],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -2014,16 +1876,12 @@
       "indexes": {
         "painting_order_key_idx": {
           "name": "painting_order_key_idx",
-          "columns": [
-            "order_key"
-          ],
+          "columns": ["order_key"],
           "isUnique": false
         },
         "painting_board_id_idx": {
           "name": "painting_board_id_idx",
-          "columns": [
-            "board_id"
-          ],
+          "columns": ["board_id"],
           "isUnique": false
         }
       },
@@ -2032,12 +1890,8 @@
           "name": "painting_board_id_painting_board_id_fk",
           "tableFrom": "painting",
           "tableTo": "painting_board",
-          "columnsFrom": [
-            "board_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["board_id"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -2158,51 +2012,6 @@
           "value": "length(trim(\"plugin_authorization\".\"auth_method\")) > 0"
         }
       }
-    },
-    "preset_message": {
-      "name": "preset_message",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "title": {
-          "name": "title",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "content": {
-          "name": "content",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "checkConstraints": {}
     },
     "user_model": {
       "name": "user_model",
@@ -2397,33 +2206,22 @@
       "indexes": {
         "user_model_preset_idx": {
           "name": "user_model_preset_idx",
-          "columns": [
-            "preset_model_id"
-          ],
+          "columns": ["preset_model_id"],
           "isUnique": false
         },
         "user_model_provider_enabled_idx": {
           "name": "user_model_provider_enabled_idx",
-          "columns": [
-            "provider_id",
-            "is_enabled"
-          ],
+          "columns": ["provider_id", "is_enabled"],
           "isUnique": false
         },
         "user_model_provider_id_order_key_idx": {
           "name": "user_model_provider_id_order_key_idx",
-          "columns": [
-            "provider_id",
-            "order_key"
-          ],
+          "columns": ["provider_id", "order_key"],
           "isUnique": false
         },
         "user_model_provider_model_unique": {
           "name": "user_model_provider_model_unique",
-          "columns": [
-            "provider_id",
-            "model_id"
-          ],
+          "columns": ["provider_id", "model_id"],
           "isUnique": true
         }
       },
@@ -2432,12 +2230,8 @@
           "name": "user_model_provider_id_user_provider_provider_id_fk",
           "tableFrom": "user_model",
           "tableTo": "user_provider",
-          "columnsFrom": [
-            "provider_id"
-          ],
-          "columnsTo": [
-            "provider_id"
-          ],
+          "columnsFrom": ["provider_id"],
+          "columnsTo": ["provider_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -2558,23 +2352,17 @@
       "indexes": {
         "user_provider_preset_idx": {
           "name": "user_provider_preset_idx",
-          "columns": [
-            "preset_provider_id"
-          ],
+          "columns": ["preset_provider_id"],
           "isUnique": false
         },
         "user_provider_enabled_idx": {
           "name": "user_provider_enabled_idx",
-          "columns": [
-            "is_enabled"
-          ],
+          "columns": ["is_enabled"],
           "isUnique": false
         },
         "user_provider_order_key_idx": {
           "name": "user_provider_order_key_idx",
-          "columns": [
-            "order_key"
-          ],
+          "columns": ["order_key"],
           "isUnique": false
         }
       },
@@ -2646,16 +2434,12 @@
       "indexes": {
         "file_folder_parent_idx": {
           "name": "file_folder_parent_idx",
-          "columns": [
-            "parent_id"
-          ],
+          "columns": ["parent_id"],
           "isUnique": false
         },
         "file_folder_trash_idx": {
           "name": "file_folder_trash_idx",
-          "columns": [
-            "trashed_with"
-          ],
+          "columns": ["trashed_with"],
           "isUnique": false
         }
       },
@@ -2664,12 +2448,8 @@
           "name": "file_folder_parent_id_file_folder_id_fk",
           "tableFrom": "file_folder",
           "tableTo": "file_folder",
-          "columnsFrom": [
-            "parent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["parent_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -2748,16 +2528,12 @@
       "indexes": {
         "library_file_folder_idx": {
           "name": "library_file_folder_idx",
-          "columns": [
-            "folder_id"
-          ],
+          "columns": ["folder_id"],
           "isUnique": false
         },
         "library_file_trash_idx": {
           "name": "library_file_trash_idx",
-          "columns": [
-            "trashed_with"
-          ],
+          "columns": ["trashed_with"],
           "isUnique": false
         }
       },
@@ -2766,12 +2542,8 @@
           "name": "library_file_folder_id_file_folder_id_fk",
           "tableFrom": "library_file",
           "tableTo": "file_folder",
-          "columnsFrom": [
-            "folder_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["folder_id"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }

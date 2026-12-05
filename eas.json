@@ -1,6 +1,6 @@
 {
   "cli": {
-    "version": "24.4.2",
+    "version": "27.11.0",
     "appVersionSource": "remote"
   },
   "build": {
@@ -51,6 +51,7 @@
       "pnpm": "12.2.1",
       "env": {
         "PROFILE": "production",
+        "DOMESTIC_STORES_ENABLED": "false",
         "SENTRY_URL": "https://sentry.io/"
       },
       "android": {
@@ -59,10 +60,19 @@
         "buildType": "apk",
         "withoutCredentials": false,
         "credentialsSource": "remote",
-        "gradleCommand": ":app:assembleRelease -PreactNativeArchitectures=arm64-v8a -Dorg.gradle.jvmargs=-Xmx4096m"
+        "gradleCommand": ":app:assembleRelease -PreactNativeArchitectures=arm64-v8a -Dorg.gradle.jvmargs=-Xmx8192m"
       },
       "ios": {
-        "channel": "production-ios"
+        "channel": "production-ios",
+        "env": { "GYM_ARCHIVE_PATH": "./build/CherryStudio.xcarchive" },
+        "buildArtifactPaths": ["ios/build/ios-symbols"]
+      }
+    },
+    "production-domestic-stores": {
+      "extends": "production",
+      "android": {
+        "channel": "production-domestic-stores",
+        "env": { "APK_UPDATES_ENABLED": "false", "DOMESTIC_STORES_ENABLED": "true" }
       }
     },
     "production-google-play": {
@@ -74,7 +84,7 @@
         "channel": "production-google-play",
         "env": { "APK_UPDATES_ENABLED": "false" },
         "buildType": "app-bundle",
-        "gradleCommand": ":app:bundleRelease -PreactNativeArchitectures=arm64-v8a -Dorg.gradle.jvmargs=-Xmx4096m"
+        "gradleCommand": ":app:bundleRelease -PreactNativeArchitectures=arm64-v8a -Dorg.gradle.jvmargs=-Xmx8192m"
       }
     }
   },
@@ -82,6 +92,13 @@
     "production": {
       "ios": {
         "ascAppId": "6809783714"
+      }
+    },
+    "production-google-play": {
+      "android": {
+        "applicationId": "com.cherryai.cherrystudio_app",
+        "track": "production",
+        "releaseStatus": "draft"
       }
     }
   }

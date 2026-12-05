@@ -4,6 +4,8 @@ import {
   AppStatePolicy,
   BaseService,
   DependsOn,
+  ErrorHandling,
+  type Event,
   Injectable,
   Phase,
   ServicePhase,
@@ -16,12 +18,30 @@ import type {
 
 import { getSystemIntegration } from '../../../../modules/system-integration';
 
+/** A foreground user action with measurable work, never a restored or automatic workload. */
+export type KeepAliveTask = {
+  /** Destination shared with the optional app card for this task. */
+  readonly deepLinkUrl?: string;
+  title: string;
+  subtitle: string;
+  completedUnitCount: number;
+  totalUnitCount: number;
+};
+
 export type KeepAliveLease = {
-  /** Idempotent; the last release across all holders stops the platform mechanism. */
-  release(): void;
+  /** Idempotent; the last release stops shared execution protection. */
+  release(outcome?: 'completed'): void;
+  /** Actual work milestones; platforms without task progress may omit this capability. */
+  update?(progress: Partial<Omit<KeepAliveTask, 'deepLinkUrl'>>): void;
 };
 
 export type KeepAliveSource = {
+  /** A pending native request reserves presentation until admission is decided. */
+  readonly systemActivities?: {
+    has(deepLinkUrl: string): boolean;
+    hasActive(): boolean;
+    onChange: Event<string | undefined>;
+  };
   getStatus?(): BackgroundExecutionStatus;
   subscribe?(listener: () => void): () => void;
   /**
@@ -29,7 +49,11 @@ export type KeepAliveSource = {
    * platform revokes execution before release; sources that cannot be revoked
    * never call it.
    */
-  acquire(tag: string, onInterrupt?: (reason: Error) => void | Promise<void>): KeepAliveLease;
+  acquire(
+    tag: string,
+    onInterrupt?: (reason: Error) => void | Promise<void>,
+    task?: KeepAliveTask,
+  ): KeepAliveLease;
 };
 
 /**
@@ -41,7 +65,8 @@ export type KeepAliveSource = {
  * when staying alive is warranted.
  */
 @Injectable('KeepAliveCoordinator')
-@ServicePhase(Phase.PostReady)
+@ServicePhase(Phase.Gate)
+@ErrorHandling('graceful')
 @DependsOn(['IosBackgroundExecutionSource', 'AndroidBackgroundActivityRuntime'])
 @AppStatePolicy('not-applicable')
 export class KeepAliveCoordinator extends BaseService implements BackgroundExecutionModule {
@@ -53,12 +78,22 @@ export class KeepAliveCoordinator extends BaseService implements BackgroundExecu
     this.source = selectSource({ android: androidForegroundService, ios: iosBackgroundExecution });
   }
 
-  acquire(tag: string, onInterrupt?: (reason: Error) => void | Promise<void>): KeepAliveLease {
+  acquire(
+    tag: string,
+    onInterrupt?: (reason: Error) => void | Promise<void>,
+    task?: KeepAliveTask,
+  ): KeepAliveLease {
     if (this.disposed) return noOpLease;
-    return this.source.acquire(tag, onInterrupt);
+    return task
+      ? this.source.acquire(tag, onInterrupt, task)
+      : this.source.acquire(tag, onInterrupt);
   }
 
   getStatus = (): BackgroundExecutionStatus => this.source.getStatus?.() ?? 'idle';
+
+  get systemActivities() {
+    return this.source.systemActivities;
+  }
 
   subscribe = (listener: () => void): (() => void) =>
     this.source.subscribe?.(listener) ?? (() => {});
@@ -72,7 +107,7 @@ export class KeepAliveCoordinator extends BaseService implements BackgroundExecu
     else await Linking.openSettings();
   };
 
-  protected onStop(): void {
+  protected override onStop(): void {
     this.disposed = true;
   }
 }

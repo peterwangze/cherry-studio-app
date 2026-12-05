@@ -2,58 +2,40 @@ import CheckIcon from '@cherrystudio/app-icons/icons/check';
 import CircleAlertIcon from '@cherrystudio/app-icons/icons/circle-alert';
 import { Button, ContentState } from '@cherrystudio/ui/components';
 import { useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Text, View } from 'react-native';
 
-import type { FirstUseSetupIntent } from '@/frontend/appShell/navigation';
+import { usePendingDesktopInvitation } from '@/frontend/appShell/devicePairing';
 
 import { SettingsScrollPage } from '../components/SettingsScrollPage';
 import { desktopConnectionErrorMessage } from '../desktopConnectionError';
-import { useDesktopPairingInput } from './DesktopPairingProvider';
-import { pairingCancelDestination } from './pairingCancelDestination';
 import { useDesktopPairing } from './useDesktopPairing';
+import { usePairingNavigation } from './usePairingNavigation';
 
-export function DeviceConnectionPairingScreen({
-  setupIntent,
-}: { setupIntent?: FirstUseSetupIntent } = {}) {
-  const { input: pendingInput, setInput } = useDesktopPairingInput();
-  const [input] = useState(pendingInput);
+export function DeviceConnectionPairingScreen() {
+  const input = usePendingDesktopInvitation();
   const { connection, error, progress, repairConnectionId } = useDesktopPairing(input);
   const { t } = useTranslation();
   const router = useRouter();
   const current = progress.at(-1);
 
-  useEffect(() => {
-    setInput(null);
-  }, [setInput]);
+  const { baseRoute, cancel } = usePairingNavigation({
+    connectionId: repairConnectionId,
+    isMissingConnection: Boolean(input?.connectionId && !repairConnectionId),
+  });
 
   const scanAgain = () =>
     router.replace({
-      pathname:
-        setupIntent === 'chat'
-          ? '/onboarding/device-connections/scan'
-          : '/settings/device-connections/scan',
+      pathname: `${baseRoute}/scan`,
       params: repairConnectionId ? { connectionId: repairConnectionId } : {},
     });
 
-  const cancel = () => router.replace(pairingCancelDestination(setupIntent, repairConnectionId));
-
   const finish = () => {
     if (!connection) return;
-    if (setupIntent === 'chat' && connection.capabilities.includes('configuration')) {
-      router.replace({
-        pathname: '/onboarding/provider-sync',
-        params: { connectionId: connection.id },
-      });
-    } else if (setupIntent === 'chat') {
-      router.replace('/onboarding');
-    } else {
-      router.replace({
-        pathname: '/settings/device-connections/[connectionId]',
-        params: { connectionId: connection.id },
-      });
-    }
+    router.dismissTo({
+      pathname: `${baseRoute}/[connectionId]`,
+      params: { connectionId: connection.id },
+    });
   };
 
   return (
