@@ -80,7 +80,9 @@ export function PresetMessageEditorScreen() {
 
   return (
     <PresetMessageEditor
-      key={messageId ?? NEW_PRESET_MESSAGE_SENTINEL}
+      // A cached copy can arrive before its refetch. Restart the form whenever the saved
+      // record changes, so the editor shows it instead of reporting it as unsaved edits.
+      key={`${messageId ?? NEW_PRESET_MESSAGE_SENTINEL}:${presetMessage?.updatedAt ?? ''}`}
       message={presetMessage}
       messageId={messageId}
     />

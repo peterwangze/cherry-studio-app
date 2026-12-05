@@ -16,9 +16,11 @@ Settings and offered in the standard chat composer's plus menu.
 
 ## Verification Driver
 
-- Jest: `ChatInputPresetMessageSheet.test.tsx`, `PresetMessageService.test.ts` and
+- Jest: `ChatInputPresetMessageSheet.test.tsx`, `PresetMessageService.test.tsx`,
   `presetMessageMigration.test.ts` (fresh install, upgrade from upstream 0.7.0, and upgrade from
-  the first fork release, whose retired `0013_boring_stingray` migration predates this one).
+  the first fork release, whose retired `0013_boring_stingray` migration predates this one),
+  `PresetMessageEditorScreen.test.tsx` and `usePresetMessages.test.tsx` (the editor adopts the
+  saved record when it reopens).
 - Device: install over the previous build, create a preset, then insert and send it from a chat.
 - i18n resource contract check: `pnpm i18n:check`.
 
@@ -27,6 +29,8 @@ Settings and offered in the standard chat composer's plus menu.
 - A created preset appears in the settings list and in the plus menu sheet.
 - Inserting places the preset content in the composer without sending; sending clears the composer
   and the message appears in the transcript.
+- Reopening an edited preset shows the saved title and content with Save disabled.
+- Deleting a preset removes it from the settings list and from the plus menu sheet.
 - Presets survive an app restart and an upgrade from the previous fork release.
 
 ## Known Pitfalls

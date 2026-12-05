@@ -48,7 +48,11 @@ export function usePresetMessageMutations() {
     refresh: ['/preset-messages'],
   });
   const updateMutation = useMutation('PATCH', '/preset-messages/:id', {
-    refresh: ['/preset-messages'],
+    refresh: ({ args }) => [
+      '/preset-messages',
+      // The editor reopens from this cached copy; do not leave the pre-save record behind.
+      ...(args ? [`/preset-messages/${args.params.id}`] : []),
+    ],
   });
   const deleteMutation = useMutation('DELETE', '/preset-messages/:id', {
     onMutate: async (variables) => {
