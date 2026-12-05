@@ -86,4 +86,28 @@ cd android && ./gradlew assembleRelease
    构建前在本地把 `context.originModulePath` 和 `path.relative(...)` 的结果
    `.split(path.sep).join('/')`，**不要提交**这处改动。
 
-自测包只用于模拟器验证。对外发布按 [Local EAS Builds](docs/guides/local-builds.md) 或 EAS 云端构建走。
+## 发布 fork 版本
+
+fork 没有上游的 EAS 凭据和自建 Mac 构建机，走不了 [Native Releases](docs/guides/cloud-releases.md)
+的流程。沿用首版的做法：本地构建 preview 变体（包名 `.preview`，不上报 Sentry，也不检查安装包更新），
+按架构拆成两个 APK。发布说明只写在 GitHub Release 里，不提交到仓库。
+
+1. **构建**：在自测环境里按架构各构建一次，每次构建后先把 `app-release.apk` 按发布命名另存。
+
+   ```bash
+   cd android
+   ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+   ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64
+   ```
+
+   切换架构前先删除 `app/build/intermediates/incremental/` 下的 `packageRelease` 和
+   `mergeReleaseJniLibFolders`，否则 `:app:packageRelease` 的增量打包会失败。
+2. **校验**：用 `aapt2 dump badging` 确认包名、版本和 `native-code`，用
+   `apksigner verify --print-certs` 确认证书。覆盖安装依赖本机 `~/.android/debug.keystore`
+   的调试证书：换机器或证书被重新生成后，签出的包无法覆盖安装旧版本。
+3. **命名**：tag 用 `v<上游版本>-preset-messages.<序号>`，APK 用
+   `cherry-studio-<tag 去掉 v>-android-<架构>.apk`，另附 `SHA256SUMS`，与上一个 Release 保持一致。
+4. **推送 tag**：上游的 `Release` 工作流由 `v*.*.*` 的 tag 触发，fork 的 tag 也会匹配。它依赖
+   fork 里没有的 Mac 构建机，永远跑不完；其中在 GitHub 机器上执行的 PR CI 可以当作一次独立的
+   Linux 验证，看完结果就取消该运行，或者直接禁用它：`gh workflow disable release.yml --repo <fork>`。
+5. **发布**：先建草稿上传资产，核对大小和校验值后再公开。
