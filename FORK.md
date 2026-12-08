@@ -161,6 +161,8 @@ fork 没有上游的 EAS 凭据和自建 Mac 构建机，走不了 [Native Relea
 按架构拆成两个 APK。发布说明只写在 GitHub Release 里，不提交到仓库。
 
 1. **构建**：在自测环境里按架构各构建一次，每次构建后先把 `app-release.apk` 按发布命名另存。
+   自更新版本要按上面「应用内检查更新」第 0 条同时传入 `FORK_UPDATE_SOURCE`、`APP_VERSION`
+   和递增的 `ANDROID_VERSION_CODE`，否则新包既不会被识别为自己的发布，也会被判为不比旧包新。
 
    ```bash
    cd android
