@@ -1,7 +1,5 @@
 import Constants from 'expo-constants';
 
-import type { ApkReleaseSource } from './apkRelease';
-
 /**
  * Where installed-package updates come from. Upstream publishes one architecture-neutral APK to
  * `CherryHQ/cherry-studio-app`; this fork publishes one APK per ABI to its own repository and tags
@@ -102,14 +100,6 @@ export function supportedAbi(): 'arm64-v8a' | 'x86_64' {
   }
   // Devices that report nothing installable still need one deterministic choice.
   throw new Error('This device has no supported CPU architecture for updates');
-}
-
-/**
- * Always downloads from GitHub, even in mainland China. The GitCode mirror only republishes
- * upstream artefacts, so a device in that region must not fall back to it for a fork build.
- */
-export function updateSources(source: UpdateSource): Record<ApkReleaseSource, UpdateSource> {
-  return { github: source, gitcode: source };
 }
 
 /** The source this build publishes to; a fork build declares itself through its Expo config. */
