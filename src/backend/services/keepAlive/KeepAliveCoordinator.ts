@@ -107,6 +107,21 @@ export class KeepAliveCoordinator extends BaseService implements BackgroundExecu
     else await Linking.openSettings();
   };
 
+  requestBatteryOptimizationExemption = async (): Promise<void> => {
+    const native = getSystemIntegration();
+    if (native?.requestBatteryOptimizationExemption) {
+      await native.requestBatteryOptimizationExemption();
+    } else {
+      await this.openSettings();
+    }
+  };
+
+  openVendorSettings = async (): Promise<void> => {
+    const native = getSystemIntegration();
+    if (native?.openVendorBackgroundSettings) await native.openVendorBackgroundSettings();
+    else await Linking.openSettings();
+  };
+
   protected override onStop(): void {
     this.disposed = true;
   }

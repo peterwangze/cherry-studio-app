@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Hoàn thành",
   "backgroundRun.android.battery": "Tối ưu hóa pin",
   "backgroundRun.android.guide": "Đặt mức sử dụng pin của Cherry Studio thành không hạn chế và cho phép tự khởi động cùng hoạt động nền. Một số điện thoại còn yêu cầu khóa ứng dụng trong danh sách ứng dụng gần đây. Những cài đặt này giúp giảm gián đoạn; hệ thống vẫn có thể dừng tác vụ.",
+  "backgroundRun.android.requestBatteryExemption": "Cho phép sử dụng pin không hạn chế",
   "backgroundRun.android.restricted": "Vẫn bị giới hạn bởi tối ưu hóa pin",
   "backgroundRun.android.unrestricted": "Đã cho phép miễn tối ưu hóa pin",
   "backgroundRun.android.vendor": "Cài đặt chạy nền của nhà sản xuất",

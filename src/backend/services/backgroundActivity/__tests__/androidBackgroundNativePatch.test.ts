@@ -218,3 +218,41 @@ test('the service and the notification bridge draw one brand color on one channe
   expect(channel).toBeDefined();
   expect(bridge).toContain(`RUNNING_CHANNEL = "${channel}"`);
 });
+
+const backgroundExecution = () =>
+  readFileSync(
+    join(
+      process.cwd(),
+      'modules/system-integration/android/src/main/java/expo/modules/systemintegration/BackgroundExecution.kt',
+    ),
+    'utf8',
+  );
+
+test('battery exemption is requested for this app and the vendor page falls back to app details', () => {
+  const manifest = readFileSync(
+    join(process.cwd(), 'modules/system-integration/android/src/main/AndroidManifest.xml'),
+    'utf8',
+  );
+  const source = backgroundExecution();
+  expect(manifest).toContain('android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS');
+  expect(source).toContain('Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS');
+  expect(source).toMatch(
+    /fun requestBatteryOptimizationExemption\(context: Context\) \{[\s\S]*?isIgnoringBatteryOptimizations\(context\.packageName\) == true\) return/,
+  );
+  expect(source).toContain('Uri.parse("package:${context.packageName}")');
+  expect(source).toMatch(
+    /for \(\(pkg, cls\) in candidates\) \{[\s\S]*?resolveActivity\(intent, PackageManager\.MATCH_DEFAULT_ONLY\) != null[\s\S]*?context\.startActivity\(intent\)/,
+  );
+});
+
+test('the service releases the Wi-Fi lock before stopping the foreground service', () => {
+  const runtime = readFileSync(join(__dirname, '../AndroidBackgroundActivityRuntime.ts'), 'utf8');
+  const start = runtime.slice(runtime.indexOf('await background.start('));
+  const stop = runtime.slice(runtime.indexOf('private async stopService()'));
+  expect(start.indexOf('acquireBackgroundWifiLock')).toBeGreaterThan(-1);
+  expect(start.indexOf('acquireBackgroundWifiLock')).toBeLessThan(
+    start.indexOf('} catch (error) {'),
+  );
+  expect(stop.indexOf('releaseBackgroundWifiLock')).toBeGreaterThan(-1);
+  expect(stop.indexOf('releaseBackgroundWifiLock')).toBeLessThan(stop.indexOf('background.stop()'));
+});

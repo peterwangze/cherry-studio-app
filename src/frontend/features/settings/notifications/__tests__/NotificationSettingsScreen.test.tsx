@@ -3,18 +3,30 @@ import { Platform } from 'react-native';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import { PreferenceProvider } from '@/frontend/data/PreferenceProvider';
+import type { BackgroundRunSettings } from '@/shared/contracts/backgroundExecution';
 import type { PreferenceClient, PreferenceKeyType } from '@/shared/data/preference';
 
 import NotificationSettingsScreen from '../NotificationSettingsScreen';
 
 const preferenceKey = 'app.ios_continued_processing.enabled';
 const titleKey = 'settings.notifications.continuedProcessing.title';
+const settingsFailedToast = {
+  label: 'settings.notifications.completion.settingsFailed',
+  variant: 'danger',
+};
 const originalVersion = Object.getOwnPropertyDescriptor(Platform, 'Version')!;
 const mockShowToast = jest.fn();
+const mockExecution = {
+  openSettings: jest.fn(),
+  requestBatteryOptimizationExemption: jest.fn(),
+  openVendorSettings: jest.fn(),
+};
+/** `undefined` is a settings read that has not returned yet. */
+let mockSettings: BackgroundRunSettings | null | undefined;
 
 jest.mock('@cherrystudio/ui/components', () => ({
   Section: Object.assign(({ children }: PropsWithChildren) => children, {
-    Item: () => null,
+    Item: 'SectionItem',
     SwitchItem: 'SwitchItem',
   }),
   useToast: () => ({ toast: { show: mockShowToast } }),
@@ -23,12 +35,14 @@ jest.mock('../../components/SettingsScrollPage', () => ({
   SettingsScrollPage: ({ children }: PropsWithChildren) => children,
 }));
 jest.mock('@/frontend/data', () => ({
-  useBackendModule: () => ({ openSettings: jest.fn() }),
+  useBackendModule: () => mockExecution,
 }));
 jest.mock('@/frontend/data/hooks', () => ({
   usePreference: jest.requireActual('@/frontend/data/hooks/usePreference').usePreference,
   useBackgroundExecutionStatus: () => 'idle',
-  useNotificationSystemSettings: () => ({ settings: {} }),
+  useNotificationSystemSettings: () => ({
+    settings: { data: mockSettings, isError: false },
+  }),
 }));
 jest.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -69,9 +83,24 @@ function continuedProcessingSwitches() {
     .filter((row) => row.props.label === titleKey);
 }
 
+function checklistRow(testID: string) {
+  return renderer.root.findByProps({ testID });
+}
+
+const backgroundSettings = (batteryOptimizationExempt: boolean | null): BackgroundRunSettings => ({
+  batteryOptimizationExempt,
+  liveActivitiesEnabled: null,
+  lowPowerMode: false,
+  manufacturer: 'Google',
+});
+
 beforeEach(() => {
   saved = undefined;
+  mockSettings = undefined;
   jest.clearAllMocks();
+  mockExecution.openSettings.mockResolvedValue(undefined);
+  mockExecution.requestBatteryOptimizationExemption.mockResolvedValue(undefined);
+  mockExecution.openVendorSettings.mockResolvedValue(undefined);
   setPreference.mockImplementation(async (key, value) => {
     if (key !== preferenceKey) return;
     saved = value as boolean;
@@ -133,4 +162,75 @@ test('leaves the committed value visible and reports a failed write', async () =
     label: 'backgroundRun.ios.saveFailed',
     variant: 'danger',
   });
+});
+
+describe('Android background running checklist', () => {
+  test('asks for the exemption directly while the battery still optimizes the app', async () => {
+    mockSettings = backgroundSettings(false);
+    render('android', 36);
+    const row = checklistRow('settings-background-battery');
+    expect(row.props.description).toBe('backgroundRun.android.restricted');
+
+    await act(async () => row.props.onPress());
+
+    expect(mockExecution.requestBatteryOptimizationExemption).toHaveBeenCalledTimes(1);
+    expect(mockExecution.openSettings).not.toHaveBeenCalled();
+  });
+
+  test('opens the optimization list for review once the exemption is allowed', async () => {
+    mockSettings = backgroundSettings(true);
+    render('android', 36);
+    const row = checklistRow('settings-background-battery');
+    expect(row.props.description).toBe('backgroundRun.android.unrestricted');
+
+    await act(async () => row.props.onPress());
+
+    expect(mockExecution.openSettings).toHaveBeenCalledTimes(1);
+    expect(mockExecution.requestBatteryOptimizationExemption).not.toHaveBeenCalled();
+  });
+
+  test('opens the list instead of a direct request while the system state is unknown', async () => {
+    render('android', 36);
+    const row = checklistRow('settings-background-battery');
+    expect(row.props.description).toBe('backgroundRun.unknown');
+
+    await act(async () => row.props.onPress());
+
+    expect(mockExecution.openSettings).toHaveBeenCalledTimes(1);
+    expect(mockExecution.requestBatteryOptimizationExemption).not.toHaveBeenCalled();
+  });
+
+  test('opens the manufacturer background page from the vendor row', async () => {
+    mockSettings = backgroundSettings(false);
+    render('android', 36);
+    const row = checklistRow('settings-background-vendor');
+    expect(row.props.description).toBe('backgroundRun.android.vendorHint');
+
+    await act(async () => row.props.onPress());
+
+    expect(mockExecution.openVendorSettings).toHaveBeenCalledTimes(1);
+    expect(mockShowToast).not.toHaveBeenCalled();
+  });
+
+  test('reports a system page that could not be opened', async () => {
+    mockSettings = backgroundSettings(false);
+    mockExecution.requestBatteryOptimizationExemption.mockRejectedValue(
+      new Error('No activity handles the request'),
+    );
+    mockExecution.openVendorSettings.mockRejectedValue(new Error('No activity handles the intent'));
+    render('android', 36);
+
+    await act(async () => checklistRow('settings-background-battery').props.onPress());
+    await act(async () => checklistRow('settings-background-vendor').props.onPress());
+
+    expect(mockShowToast).toHaveBeenCalledTimes(2);
+    expect(mockShowToast).toHaveBeenNthCalledWith(1, settingsFailedToast);
+    expect(mockShowToast).toHaveBeenNthCalledWith(2, settingsFailedToast);
+  });
+});
+
+test('other platforms keep the single background settings row without the Android checklist', () => {
+  render('ios', '18.7');
+  expect(renderer.root.findAllByProps({ testID: 'settings-background-battery' })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: 'settings-background-vendor' })).toHaveLength(0);
 });

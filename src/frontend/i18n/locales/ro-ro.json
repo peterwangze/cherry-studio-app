@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Finalizat",
   "backgroundRun.android.battery": "Optimizarea bateriei",
   "backgroundRun.android.guide": "Setați utilizarea bateriei pentru Cherry Studio fără restricții și permiteți pornirea automată și activitatea în fundal. Unele telefoane cer și blocarea aplicației în lista celor recente. Aceste setări reduc întreruperile; sistemul poate totuși opri sarcinile.",
+  "backgroundRun.android.requestBatteryExemption": "Permite utilizarea nerestricționată a bateriei",
   "backgroundRun.android.restricted": "Optimizarea bateriei se aplică în continuare",
   "backgroundRun.android.unrestricted": "Excepție de la optimizarea bateriei permisă",
   "backgroundRun.android.vendor": "Setările de fundal ale producătorului",

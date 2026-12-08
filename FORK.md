@@ -1,14 +1,16 @@
 # Fork 维护说明
 
 本仓库是 [CherryHQ/cherry-studio-app](https://github.com/CherryHQ/cherry-studio-app) 的 fork，
-在上游之上只保留一个增量功能：**预设消息**（设置页管理 + 聊天输入框 "+" 菜单选择填入/发送）。
+在上游之上只保留两个增量功能：**预设消息**（设置页管理 + 聊天输入框 "+" 菜单选择填入/发送）
+和**后台运行能力完善**（Android 电池优化直接授权、厂商后台设置深链、Wi-Fi 锁、首次引导与
+设置页检查清单）。
 
 本文件只存在于 fork 中，上游没有同路径文件，同步时不会冲突。除本文件和下列增量外，
 其余内容与上游保持一致。
 
 ## 分支模型
 
-`main` = 上游 `main` + 预设消息增量。采用**合并式跟随**：
+`main` = 上游 `main` + 预设消息与后台运行增量。采用**合并式跟随**：
 
 - 只做 `git merge upstream/main`，不 rebase、不 force push，历史和已发布的 tag 始终有效。
 - `upstream` 远程只跟踪 `main`（`git remote set-branches upstream main`）。
@@ -21,7 +23,17 @@
 | 独有文件 | `src/**/presetMessage*`、`src/**/PresetMessage*`、`src/**/ChatInputPresetMessageSheet*`、`src/app/(drawer)/settings/preset-messages*`、`src/frontend/features/settings/presetMessages/`、`migrations/sqlite-drizzle/0022_preset_message.*`、`docs/features/preset-messages.md` |
 | 上游文件中的少量插入 | `apiHandlers.ts`（懒加载路由组）、`createDataServices.ts`（懒加载 getter）、`createAppBootstrapRuntime.ts`、`schemas/index.ts`、`apiSchemas.ts`、`migrations.ts`、`_journal.json`、`migrations.test.ts`（表清单） |
 | 界面入口 | `ChatInput.tsx`（1 行）、`ChatInputMenu.tsx`（菜单行 + 面板）、`SettingsScreen.tsx`（1 行）、ChatInput `README.md`、`docs/features/README.md` |
-| 文案 | `src/frontend/i18n/locales/*.json`，13 个语言各 27 个键 |
+| 后台运行（原生） | `modules/system-integration/android/src/main/AndroidManifest.xml`（新增 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`）、`BackgroundExecution.kt`（直接授权、厂商后台深链、Wi-Fi 锁）、`SystemIntegrationModule.kt`、`modules/system-integration/types.ts` |
+| 后台运行（接线与界面） | `src/shared/contracts/backgroundExecution.ts`、`src/backend/services/keepAlive/KeepAliveCoordinator.ts`、`src/backend/services/backgroundActivity/AndroidBackgroundActivityRuntime.ts`、`src/frontend/features/onboarding/setup/{NotificationsOnboardingStep.tsx,useOnboardingProgress.ts}`、`src/frontend/features/settings/notifications/NotificationSettingsScreen.tsx`、`src/frontend/features/settings/SettingsScreen.tsx`、`preferenceSchema.ts`（新增 `app.background_run_setup.seen`）、`docs/features/voice-and-background.md` |
+| 文案 | `src/frontend/i18n/locales/*.json`，13 个语言各 27 个预设消息键 + 1 个 `backgroundRun.android.requestBatteryExemption` |
+
+后台运行的实现要点（同步上游时若这些文件被重构，按新结构重新接线）：
+
+- Wi-Fi 锁跟随**共享前台服务**，不是单个租约：一个任务结束不能释放仍有其他任务在跑时的锁，
+  且必须在服务停止前释放。
+- 厂商自启动页不是公开 API，逐个候选组件用 `resolveActivity` 探测，全部不可用时降级到应用详情页。
+- 引导完成时写 `app.background_run_setup.seen`（不是上游的 `app.background_run_guidance.seen`），
+  老用户升级后该键为未看过，首次受保护运行时才会提示。
 
 ## 同步步骤
 

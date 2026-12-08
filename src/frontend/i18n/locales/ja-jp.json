@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "完了",
   "backgroundRun.android.battery": "バッテリー最適化",
   "backgroundRun.android.guide": "Cherry Studio のバッテリー使用を制限なしに設定し、自動起動とバックグラウンド動作を許可してください。一部の端末では最近使ったアプリでのロックも必要です。これらの設定で中断を減らせますが、システムがタスクを停止する場合があります。",
+  "backgroundRun.android.requestBatteryExemption": "バッテリーの最適化を無視する",
   "backgroundRun.android.restricted": "バッテリー最適化の制限があります",
   "backgroundRun.android.unrestricted": "バッテリー最適化の除外が許可されています",
   "backgroundRun.android.vendor": "メーカーのバックグラウンド設定",

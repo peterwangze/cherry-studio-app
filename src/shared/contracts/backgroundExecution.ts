@@ -13,4 +13,6 @@ export interface BackgroundExecutionModule {
   subscribe(listener: () => void): () => void;
   getSettings(): Promise<BackgroundRunSettings | null>;
   openSettings(): Promise<void>;
+  requestBatteryOptimizationExemption(): Promise<void>;
+  openVendorSettings(): Promise<void>;
 }

@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Terminé",
   "backgroundRun.android.battery": "Optimisation de la batterie",
   "backgroundRun.android.guide": "Autorisez une utilisation sans restriction de la batterie pour Cherry Studio, le démarrage automatique et l’activité en arrière-plan. Certains téléphones exigent aussi le verrouillage dans les applications récentes. Ces réglages réduisent les interruptions ; le système peut toujours arrêter les tâches.",
+  "backgroundRun.android.requestBatteryExemption": "Autoriser l’utilisation illimitée de la batterie",
   "backgroundRun.android.restricted": "Optimisation de la batterie toujours appliquée",
   "backgroundRun.android.unrestricted": "Exemption d’optimisation de la batterie autorisée",
   "backgroundRun.android.vendor": "Réglages d’arrière-plan du fabricant",

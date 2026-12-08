@@ -26,6 +26,10 @@ class SystemIntegrationModule : Module() {
     AsyncFunction("completeEntry") Coroutine { id: String -> withContext(Dispatchers.IO) { SystemEntryStore.complete(context, id) } }
     AsyncFunction("getBackgroundRunSettings") { BackgroundExecution.settings(context) }
     AsyncFunction("openBackgroundRunSettings") { BackgroundExecution.openSettings(context) }
+    AsyncFunction("requestBatteryOptimizationExemption") { BackgroundExecution.requestBatteryOptimizationExemption(context) }
+    AsyncFunction("openVendorBackgroundSettings") { BackgroundExecution.openVendorSettings(context) }
+    AsyncFunction("acquireBackgroundWifiLock") { BackgroundExecution.acquireWifiLock(context) }
+    AsyncFunction("releaseBackgroundWifiLock") { BackgroundExecution.releaseWifiLock() }
     Function("getBackgroundTaskNotificationId") { key: String -> BackgroundExecution.notificationId(context, key) }
     AsyncFunction("showBackgroundTaskNotification") { id: Int, title: String, body: String, url: String?, ongoing: Boolean, alert: Boolean, channelName: String, options: Map<String, Any?>? ->
       BackgroundExecution.show(context, id, title, body, url, ongoing, alert, channelName, options)

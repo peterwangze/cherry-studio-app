@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Abgeschlossen",
   "backgroundRun.android.battery": "Akkuoptimierung",
   "backgroundRun.android.guide": "Stellen Sie die Akkunutzung von Cherry Studio auf uneingeschränkt und erlauben Sie Autostart und Hintergrundaktivität. Bei manchen Geräten muss die App auch in der App-Übersicht gesperrt werden. Diese Einstellungen verringern Unterbrechungen; das System kann Aufgaben weiterhin stoppen.",
+  "backgroundRun.android.requestBatteryExemption": "Uneingeschränkte Akkunutzung zulassen",
   "backgroundRun.android.restricted": "Akkuoptimierung weiterhin aktiv",
   "backgroundRun.android.unrestricted": "Ausnahme von der Akkuoptimierung erlaubt",
   "backgroundRun.android.vendor": "Hintergrundeinstellungen des Herstellers",

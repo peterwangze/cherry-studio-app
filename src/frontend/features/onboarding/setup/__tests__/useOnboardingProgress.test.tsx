@@ -53,7 +53,7 @@ it('writes and commits even when the screen is unfocused at press time', async (
   await act(async () => expect(await hook.current.advance('login')).toBe(true));
   expect(hook.client.setMultiple).toHaveBeenCalledTimes(1);
   expect(hook.client.setMultiple).toHaveBeenCalledWith(
-    { 'app.onboarding.status': 'login', 'app.background_run_guidance.seen': true },
+    { 'app.onboarding.status': 'login', 'app.background_run_setup.seen': true },
     { optimistic: false },
   );
   expect(hook.current.status).toBe('login');
@@ -110,10 +110,10 @@ it('commits login and background guidance together without optimistic updates', 
   const hook = await mountHook(useOnboardingProgress);
   await act(async () => expect(await hook.current.advance('login')).toBe(true));
   expect(hook.client.setMultiple).toHaveBeenCalledWith(
-    { 'app.onboarding.status': 'login', 'app.background_run_guidance.seen': true },
+    { 'app.onboarding.status': 'login', 'app.background_run_setup.seen': true },
     { optimistic: false },
   );
-  expect(hook.client.getCachedValue('app.background_run_guidance.seen')).toBe(true);
+  expect(hook.client.getCachedValue('app.background_run_setup.seen')).toBe(true);
   await hook.unmount();
 });
 

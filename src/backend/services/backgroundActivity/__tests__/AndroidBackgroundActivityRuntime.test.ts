@@ -54,6 +54,8 @@ const mockTaskNative = {
     mockTaskNotifications.delete(id);
   }),
   clearBackgroundTaskNotifications: jest.fn(async () => {}),
+  acquireBackgroundWifiLock: jest.fn(async () => {}),
+  releaseBackgroundWifiLock: jest.fn(async () => {}),
 };
 jest.mock('../../../../../modules/system-integration', () => ({
   getSystemIntegration: () => mockTaskNative,
@@ -741,6 +743,56 @@ test('pre-Android-15 execution does not inherit the dataSync timeout', async () 
   jest.advanceTimersByTime(360 * 60_000);
   await flush();
   expect(interrupted).not.toHaveBeenCalled();
+});
+
+test('the Wi-Fi lock follows the shared service and is released before the service stops', async () => {
+  const chat = runtime.acquire('chat');
+  const painting = runtime.acquire('painting');
+  await flush();
+  expect(mockTaskNative.acquireBackgroundWifiLock).toHaveBeenCalledTimes(1);
+  expect(mockTaskNative.acquireBackgroundWifiLock.mock.invocationCallOrder[0]).toBeGreaterThan(
+    native.start.mock.invocationCallOrder[0]!,
+  );
+  chat.release();
+  await flush();
+  expect(mockTaskNative.releaseBackgroundWifiLock).not.toHaveBeenCalled();
+  painting.release();
+  await flush();
+  expect(mockTaskNative.releaseBackgroundWifiLock).toHaveBeenCalledTimes(1);
+  expect(mockTaskNative.releaseBackgroundWifiLock.mock.invocationCallOrder[0]).toBeLessThan(
+    native.stop.mock.invocationCallOrder[0]!,
+  );
+});
+
+test('work that never gets the service does not take the Wi-Fi lock', async () => {
+  setAppState('background');
+  const hidden = runtime.acquire('hidden');
+  await flush();
+  expect(native.start).not.toHaveBeenCalled();
+  expect(mockTaskNative.acquireBackgroundWifiLock).not.toHaveBeenCalled();
+  hidden.release();
+  await flush();
+
+  // Only a visible app attempts admission, so the refusal must be reached from the foreground.
+  setAppState('active');
+  native.start.mockRejectedValueOnce(new Error('Native service admission failed'));
+  runtime.acquire('refused');
+  await flush();
+  expect(native.start).toHaveBeenCalledTimes(1);
+  expect(mockTaskNative.acquireBackgroundWifiLock).not.toHaveBeenCalled();
+  expect(runtime.getStatus()).toBe('limited');
+});
+
+test('native service loss releases the Wi-Fi lock with the interrupted tasks', async () => {
+  const interrupted = jest.fn();
+  runtime.acquire('chat', interrupted);
+  await flush();
+  expect(mockTaskNative.acquireBackgroundWifiLock).toHaveBeenCalledTimes(1);
+  running = false;
+  for (const listener of serviceStoppedListeners) listener();
+  await flush();
+  expect(interrupted).toHaveBeenCalledTimes(1);
+  expect(mockTaskNative.releaseBackgroundWifiLock).toHaveBeenCalledTimes(1);
 });
 
 function props(phase: BackgroundReplyActivityProps['phase']): BackgroundReplyActivityProps {

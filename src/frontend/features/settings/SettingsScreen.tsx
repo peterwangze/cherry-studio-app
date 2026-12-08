@@ -127,6 +127,7 @@ export default function SettingsScreen() {
                 label={t('settings.items.notifications')}
                 leading={<BellIcon className="size-4 text-foreground" />}
                 onPress={() => router.push('/settings/notifications')}
+                testID="settings-notifications"
               />
             ) : null}
             <Section.Item

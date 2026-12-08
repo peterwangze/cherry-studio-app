@@ -418,6 +418,7 @@ export class AndroidBackgroundActivityRuntime
             foregroundServiceType: ['dataSync'],
             progressBar: { max: 1, value: 0, indeterminate: true },
           });
+          await this.native?.acquireBackgroundWifiLock?.();
         } catch (error) {
           this.continueUnprotected(generation, error);
           return;
@@ -472,6 +473,7 @@ export class AndroidBackgroundActivityRuntime
 
   private async stopService(): Promise<void> {
     this.clearDeadline();
+    await this.native?.releaseBackgroundWifiLock?.();
     if (this.background?.isRunning()) await this.background.stop();
     this.lastServiceContent = undefined;
     this.publishStatus();

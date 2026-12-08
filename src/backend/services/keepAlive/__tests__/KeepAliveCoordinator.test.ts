@@ -1,8 +1,13 @@
-import { Platform } from 'react-native';
+import { Linking, Platform } from 'react-native';
 
 import { KeepAliveCoordinator, type KeepAliveSource } from '../KeepAliveCoordinator';
 
 type OnInterrupt = (reason: Error) => void | Promise<void>;
+
+let mockNative: Record<string, jest.Mock> | null = null;
+jest.mock('../../../../../modules/system-integration', () => ({
+  getSystemIntegration: () => mockNative,
+}));
 
 function createSource() {
   const release = jest.fn();
@@ -64,5 +69,44 @@ describe('KeepAliveCoordinator', () => {
     coordinator.acquire('late').release();
 
     expect(ios.acquire).not.toHaveBeenCalled();
+  });
+
+  test('hands the battery exemption request and the vendor page to the native module', async () => {
+    mockNative = {
+      openBackgroundRunSettings: jest.fn(),
+      requestBatteryOptimizationExemption: jest.fn(),
+      openVendorBackgroundSettings: jest.fn(),
+    };
+    const coordinator = new KeepAliveCoordinator(createSource().source, createSource().source);
+    await coordinator._doInit();
+
+    await coordinator.requestBatteryOptimizationExemption();
+    await coordinator.openVendorSettings();
+
+    expect(mockNative.requestBatteryOptimizationExemption).toHaveBeenCalledTimes(1);
+    expect(mockNative.openVendorBackgroundSettings).toHaveBeenCalledTimes(1);
+    expect(mockNative.openBackgroundRunSettings).not.toHaveBeenCalled();
+  });
+
+  test('a missing direct request falls back to the battery optimization list', async () => {
+    mockNative = { openBackgroundRunSettings: jest.fn() };
+    const coordinator = new KeepAliveCoordinator(createSource().source, createSource().source);
+    await coordinator._doInit();
+
+    await coordinator.requestBatteryOptimizationExemption();
+
+    expect(mockNative.openBackgroundRunSettings).toHaveBeenCalledTimes(1);
+  });
+
+  test('a native boundary without these methods falls back to system settings', async () => {
+    mockNative = null;
+    const open = jest.spyOn(Linking, 'openSettings').mockResolvedValue(undefined);
+    const coordinator = new KeepAliveCoordinator(createSource().source, createSource().source);
+    await coordinator._doInit();
+
+    await coordinator.requestBatteryOptimizationExemption();
+    await coordinator.openVendorSettings();
+
+    expect(open).toHaveBeenCalledTimes(2);
   });
 });

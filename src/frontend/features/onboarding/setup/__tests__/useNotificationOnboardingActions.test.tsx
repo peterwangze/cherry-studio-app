@@ -85,7 +85,7 @@ it.each([
   await act(async () => hook.current.skip());
   expect(hook.current.isActing).toBe(false);
   expect(hook.current.progress.status).toBe('login');
-  expect(client.getCachedValue('app.background_run_guidance.seen')).toBe(true);
+  expect(client.getCachedValue('app.background_run_setup.seen')).toBe(true);
   expect(client.setMultiple).toHaveBeenCalledTimes(1);
   await act(async () => {
     if (outcome === 'resolve') pending.resolve(permission('undetermined'));
@@ -105,9 +105,9 @@ it('persists login and guidance when skipping an unfocused notification step', a
   const hook = await mountHook(useActions);
   await act(async () => hook.current.skip());
   expect(hook.current.progress.status).toBe('login');
-  expect(hook.client.getCachedValue('app.background_run_guidance.seen')).toBe(true);
+  expect(hook.client.getCachedValue('app.background_run_setup.seen')).toBe(true);
   expect(hook.client.setMultiple).toHaveBeenCalledWith(
-    { 'app.onboarding.status': 'login', 'app.background_run_guidance.seen': true },
+    { 'app.onboarding.status': 'login', 'app.background_run_setup.seen': true },
     { optimistic: false },
   );
   expect(getPermissions).not.toHaveBeenCalled();
@@ -221,7 +221,7 @@ it.each([true, false])(
     expect(mockSetPermission).not.toHaveBeenCalled();
     expect(client.set).not.toHaveBeenCalled();
     expect(client.setMultiple).toHaveBeenCalledWith(
-      { 'app.onboarding.status': 'login', 'app.background_run_guidance.seen': true },
+      { 'app.onboarding.status': 'login', 'app.background_run_setup.seen': true },
       { optimistic: false },
     );
     expect(client.getCachedValue('chat.completion_notifications.enabled')).toBe(enabled);

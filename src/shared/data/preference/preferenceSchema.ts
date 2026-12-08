@@ -90,7 +90,10 @@ export interface PreferenceSchema {
   'app.user.id': string;
   'app.user.name': string;
 
+  /** Superseded by `app.background_run_setup.seen`; stored values stay valid. */
   'app.background_run_guidance.seen': boolean;
+  /** Onboarding or the first protected run settles the background setup prompt for this device. */
+  'app.background_run_setup.seen': boolean;
   /** Device-local audio opt-in; null means unseen, and only explicit confirmation stores true. */
   'app.background_audio.consent': boolean | null;
   /** Allows iOS to continue explicitly started tasks on this device. */
@@ -165,6 +168,7 @@ export const PreferenceDefaults = {
   'app.user.name': '',
 
   'app.background_run_guidance.seen': false,
+  'app.background_run_setup.seen': false,
   'app.background_audio.consent': null,
   'app.ios_continued_processing.enabled': true,
 
@@ -217,6 +221,7 @@ export type PreferenceKeyType = keyof PreferenceSchema;
 /** Application choices inherited once by a newly created account/organization profile. */
 export const INHERITABLE_PREFERENCE_KEYS = [
   'app.background_run_guidance.seen',
+  'app.background_run_setup.seen',
   'app.feedback.shake_enabled',
   'app.feedback.shake_hint_decision',
   'app.language',
@@ -242,6 +247,7 @@ export const INHERITABLE_PREFERENCE_KEYS = [
 export const DEVICE_LOCAL_PREFERENCE_KEYS = [
   'app.background_audio.consent',
   'app.background_run_guidance.seen',
+  'app.background_run_setup.seen',
   'app.feedback.shake_enabled',
   'app.feedback.shake_hint_decision',
   'app.ios_continued_processing.enabled',

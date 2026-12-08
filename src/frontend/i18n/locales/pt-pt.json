@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Concluído",
   "backgroundRun.android.battery": "Otimização da bateria",
   "backgroundRun.android.guide": "Defina a utilização da bateria do Cherry Studio como sem restrições e permita o arranque automático e a atividade em segundo plano. Alguns telemóveis também exigem bloquear a aplicação nas aplicações recentes. Estas definições reduzem interrupções; o sistema ainda pode parar tarefas.",
+  "backgroundRun.android.requestBatteryExemption": "Permitir utilização de bateria sem restrições",
   "backgroundRun.android.restricted": "A otimização da bateria continua ativa",
   "backgroundRun.android.unrestricted": "Exceção à otimização da bateria permitida",
   "backgroundRun.android.vendor": "Definições de segundo plano do fabricante",

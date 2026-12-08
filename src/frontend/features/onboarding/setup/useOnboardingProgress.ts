@@ -11,7 +11,7 @@ import type { PreferenceSchema } from '@/shared/data/preference/preferenceSchema
 export type OnboardingStatus = PreferenceSchema['app.onboarding.status'];
 const PREFERENCES = {
   status: 'app.onboarding.status',
-  guidanceSeen: 'app.background_run_guidance.seen',
+  guidanceSeen: 'app.background_run_setup.seen',
 } as const;
 
 export function useOnboardingProgress() {

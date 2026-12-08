@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Ολοκληρώθηκε",
   "backgroundRun.android.battery": "Βελτιστοποίηση μπαταρίας",
   "backgroundRun.android.guide": "Ορίστε απεριόριστη χρήση μπαταρίας για το Cherry Studio και επιτρέψτε αυτόματη εκκίνηση και δραστηριότητα παρασκηνίου. Ορισμένα τηλέφωνα απαιτούν και κλείδωμα στις πρόσφατες εφαρμογές. Αυτές οι ρυθμίσεις μειώνουν τις διακοπές, αλλά το σύστημα μπορεί να σταματήσει εργασίες.",
+  "backgroundRun.android.requestBatteryExemption": "Να επιτρέπεται η απεριόριστη χρήση μπαταρίας",
   "backgroundRun.android.restricted": "Ισχύουν περιορισμοί βελτιστοποίησης μπαταρίας",
   "backgroundRun.android.unrestricted": "Επιτρέπεται η εξαίρεση από τη βελτιστοποίηση μπαταρίας",
   "backgroundRun.android.vendor": "Ρυθμίσεις παρασκηνίου κατασκευαστή",

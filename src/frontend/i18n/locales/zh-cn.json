@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "已完成",
   "backgroundRun.android.battery": "电池优化",
   "backgroundRun.android.guide": "请将 Cherry Studio 的电池策略设为不受限制，并允许自启动和后台运行。部分手机还需在最近任务中锁定应用。这些设置能减少中断，系统仍可能停止任务。",
+  "backgroundRun.android.requestBatteryExemption": "允许忽略电池优化",
   "backgroundRun.android.restricted": "仍受电池优化限制",
   "backgroundRun.android.unrestricted": "已允许忽略电池优化",
   "backgroundRun.android.vendor": "厂商后台设置",

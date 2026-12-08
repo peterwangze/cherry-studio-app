@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "已完成",
   "backgroundRun.android.battery": "電池最佳化",
   "backgroundRun.android.guide": "請將 Cherry Studio 的電池使用設為不受限制，並允許自動啟動和背景執行。部分手機還需在最近使用的應用程式中鎖定本應用程式。這些設定能減少中斷，系統仍可能停止工作。",
+  "backgroundRun.android.requestBatteryExemption": "允許忽略電池最佳化",
   "backgroundRun.android.restricted": "仍受電池最佳化限制",
   "backgroundRun.android.unrestricted": "已允許忽略電池最佳化",
   "backgroundRun.android.vendor": "廠商背景設定",

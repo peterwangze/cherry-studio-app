@@ -55,6 +55,15 @@ test('background audio needs a new device-local decision rather than prior guida
   expect(DEVICE_LOCAL_PREFERENCE_KEYS).toContain('app.background_audio.consent');
 });
 
+test('the background setup prompt is a device-local decision that does not inherit prior guidance', () => {
+  const key = 'app.background_run_setup.seen';
+  expect(isPreferenceKey(key)).toBe(true);
+  expect(key).toMatch(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
+  expect(getDefaultValue(key)).toBe(false);
+  expect(DEVICE_LOCAL_PREFERENCE_KEYS).toContain(key);
+  expect(INHERITABLE_PREFERENCE_KEYS).toContain(key);
+});
+
 test('iOS continued processing defaults on and keeps the device choice on restore', () => {
   const key = 'app.ios_continued_processing.enabled';
   expect(isPreferenceKey(key)).toBe(true);

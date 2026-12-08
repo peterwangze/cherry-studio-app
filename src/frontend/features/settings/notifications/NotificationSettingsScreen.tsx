@@ -49,6 +49,16 @@ export default function NotificationSettingsScreen() {
   const openBackgroundSettings = () => {
     void execution.openSettings().catch(reportSettingsFailure);
   };
+  const openBatterySettings = () => {
+    const action =
+      settings?.batteryOptimizationExempt === false
+        ? execution.requestBatteryOptimizationExemption()
+        : execution.openSettings();
+    void action.catch(reportSettingsFailure);
+  };
+  const openVendorBackgroundSettings = () => {
+    void execution.openVendorSettings().catch(reportSettingsFailure);
+  };
   const openSystemSettings = () => {
     void openSettings().catch(reportSettingsFailure);
   };
@@ -120,12 +130,14 @@ export default function NotificationSettingsScreen() {
                   ? 'backgroundRun.android.restricted'
                   : 'backgroundRun.unknown',
             )}
-            onPress={openBackgroundSettings}
+            onPress={openBatterySettings}
+            testID="settings-background-battery"
           />
           <Section.Item
             label={t('backgroundRun.android.vendor')}
             description={t('backgroundRun.android.vendorHint')}
-            onPress={openSystemSettings}
+            onPress={openVendorBackgroundSettings}
+            testID="settings-background-vendor"
           />
         </Section>
       ) : (

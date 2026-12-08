@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Completed",
   "backgroundRun.android.battery": "Battery optimization",
   "backgroundRun.android.guide": "Set Cherry Studio battery usage to unrestricted and allow autostart and background activity. Some phones also require locking the app in recent apps. These settings reduce interruptions; the system may still stop tasks.",
+  "backgroundRun.android.requestBatteryExemption": "Allow unrestricted battery usage",
   "backgroundRun.android.restricted": "Battery optimization still applies",
   "backgroundRun.android.unrestricted": "Battery optimization exemption allowed",
   "backgroundRun.android.vendor": "Manufacturer background settings",

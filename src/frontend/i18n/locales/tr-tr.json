@@ -282,6 +282,7 @@
   "backgroundActivity.completed": "Tamamlandı",
   "backgroundRun.android.battery": "Pil optimizasyonu",
   "backgroundRun.android.guide": "Cherry Studio pil kullanımını sınırsız olarak ayarlayın ve otomatik başlatma ile arka plan etkinliğine izin verin. Bazı telefonlarda uygulamayı son uygulamalar listesinde kilitlemek de gerekir. Bu ayarlar kesintileri azaltır; sistem yine de görevleri durdurabilir.",
+  "backgroundRun.android.requestBatteryExemption": "Kısıtlamasız pil kullanımına izin ver",
   "backgroundRun.android.restricted": "Pil optimizasyonu hâlâ uygulanıyor",
   "backgroundRun.android.unrestricted": "Pil optimizasyonu istisnasına izin verildi",
   "backgroundRun.android.vendor": "Üreticinin arka plan ayarları",

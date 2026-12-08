@@ -90,18 +90,62 @@ export function NotificationsOnboardingStep({ progress }: { progress: Onboarding
         <Text className="text-sm text-muted-foreground">
           {t(Platform.OS === 'ios' ? 'backgroundRun.ios.guide' : 'backgroundRun.android.guide')}
         </Text>
-        {settings?.lowPowerMode ? (
+        {Platform.OS === 'android' ? (
           <Text className="text-sm text-muted-foreground">
-            {t('backgroundRun.ios.power')}: {t('backgroundRun.enabled')}
+            {t('backgroundRun.android.battery')}:{' '}
+            {t(
+              settings?.batteryOptimizationExempt === true
+                ? 'backgroundRun.android.unrestricted'
+                : settings?.batteryOptimizationExempt === false
+                  ? 'backgroundRun.android.restricted'
+                  : 'backgroundRun.unknown',
+            )}
           </Text>
         ) : null}
-        <OnboardingButton
-          disabled={busy}
-          onPress={() => void act(() => execution.openSettings())}
-          variant="secondary"
-        >
-          {t('backgroundRun.settings')}
-        </OnboardingButton>
+        {settings?.lowPowerMode ? (
+          <Text className="text-sm text-muted-foreground">
+            {t(Platform.OS === 'ios' ? 'backgroundRun.ios.power' : 'backgroundRun.power')}:{' '}
+            {t('backgroundRun.enabled')}
+          </Text>
+        ) : null}
+        {Platform.OS === 'android' ? (
+          <>
+            <OnboardingButton
+              disabled={busy}
+              onPress={() =>
+                void act(() =>
+                  settings?.batteryOptimizationExempt === false
+                    ? execution.requestBatteryOptimizationExemption()
+                    : execution.openSettings(),
+                )
+              }
+              testID="onboarding-background-battery"
+              variant="secondary"
+            >
+              {t(
+                settings?.batteryOptimizationExempt === false
+                  ? 'backgroundRun.android.requestBatteryExemption'
+                  : 'backgroundRun.android.battery',
+              )}
+            </OnboardingButton>
+            <OnboardingButton
+              disabled={busy}
+              onPress={() => void act(() => execution.openVendorSettings())}
+              testID="onboarding-background-vendor"
+              variant="text"
+            >
+              {t('backgroundRun.android.vendor')}
+            </OnboardingButton>
+          </>
+        ) : (
+          <OnboardingButton
+            disabled={busy}
+            onPress={() => void act(() => execution.openSettings())}
+            variant="secondary"
+          >
+            {t('backgroundRun.settings')}
+          </OnboardingButton>
+        )}
       </View>
     </OnboardingPage>
   );

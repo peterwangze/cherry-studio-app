@@ -46,6 +46,13 @@ export interface SystemIntegrationNativeModule {
     manufacturer: string;
   }>;
   openBackgroundRunSettings?(): Promise<void>;
+  /** Android-only: opens the direct system dialog to exempt the app from battery optimization. */
+  requestBatteryOptimizationExemption?(): Promise<void>;
+  /** Android-only: opens the OEM autostart/background settings page, falling back to app details. */
+  openVendorBackgroundSettings?(): Promise<void>;
+  /** Android-only: holds a low-latency Wi-Fi lock while background execution protection is active. */
+  acquireBackgroundWifiLock?(): Promise<void>;
+  releaseBackgroundWifiLock?(): Promise<void>;
   /** iOS-only finite execution window; it does not enable a background mode. */
   beginBackgroundExecution?(id: string): Promise<boolean>;
   endBackgroundExecution?(id: string): Promise<void>;

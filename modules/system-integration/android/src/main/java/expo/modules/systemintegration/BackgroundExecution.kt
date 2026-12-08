@@ -4,13 +4,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import java.util.Locale
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 
@@ -24,6 +28,54 @@ internal object BackgroundExecution {
    * accents (luminance > 0.179), so `brand` #FF5757 is darkened to keep the mark white.
    */
   private const val BRAND_COLOR = 0xFFC74444.toInt()
+  private const val WIFI_LOCK_TAG = "CherryStudio:background-execution"
+  private var wifiLock: WifiManager.WifiLock? = null
+
+  private val VENDOR_GROUPS = mapOf(
+    "xiaomi" to "xiaomi",
+    "redmi" to "xiaomi",
+    "poco" to "xiaomi",
+    "huawei" to "huawei",
+    "honor" to "huawei",
+    "oppo" to "oppo",
+    "oneplus" to "oppo",
+    "realme" to "oppo",
+    "vivo" to "vivo",
+    "iqoo" to "vivo",
+    "samsung" to "samsung",
+    "meizu" to "meizu"
+  )
+
+  private val VENDOR_COMPONENTS: Map<String, List<Pair<String, String>>> = mapOf(
+    "xiaomi" to listOf(
+      "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+      "com.miui.powerkeeper" to "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+    ),
+    "huawei" to listOf(
+      "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+      "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+      "com.huawei.systemmanager" to "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"
+    ),
+    "oppo" to listOf(
+      "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+      "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+      "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+      "com.oplus.battery" to "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"
+    ),
+    "vivo" to listOf(
+      "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+      "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+      "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"
+    ),
+    "samsung" to listOf(
+      "com.samsung.android.lool" to "com.samsung.android.sm.battery.ui.BatteryActivity",
+      "com.samsung.android.sm" to "com.samsung.android.sm.battery.ui.BatteryActivity"
+    ),
+    "meizu" to listOf(
+      "com.meizu.safe" to "com.meizu.safe.permission.SmartBGActivity",
+      "com.meizu.safe" to "com.meizu.safe.security.SHOW_APPSEC"
+    )
+  )
 
   @Synchronized
   fun notificationId(context: Context, key: String): Int {
@@ -50,9 +102,74 @@ internal object BackgroundExecution {
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try { context.startActivity(intent) }
     catch (_: Exception) {
-      context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-        Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      openAppDetails(context)
     }
+  }
+
+  fun requestBatteryOptimizationExemption(context: Context) {
+    val power = context.getSystemService(PowerManager::class.java)
+    if (power?.isIgnoringBatteryOptimizations(context.packageName) == true) return
+    val intent = Intent(
+      Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+      Uri.parse("package:${context.packageName}")
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try { context.startActivity(intent) }
+    catch (_: Exception) {
+      openSettings(context)
+    }
+  }
+
+  fun openVendorSettings(context: Context) {
+    val vendor = listOf(Build.BRAND, Build.MANUFACTURER)
+      .map { it.orEmpty().trim().lowercase(Locale.ROOT) }
+      .firstNotNullOfOrNull { VENDOR_GROUPS[it] }
+    val candidates = VENDOR_COMPONENTS[vendor].orEmpty()
+    for ((pkg, cls) in candidates) {
+      val intent = Intent().setComponent(ComponentName(pkg, cls))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      if (context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+        try {
+          context.startActivity(intent)
+          return
+        } catch (_: Exception) {
+          // Try next vendor activity before falling back to app details.
+        }
+      }
+    }
+    openAppDetails(context)
+  }
+
+  @Synchronized
+  fun acquireWifiLock(context: Context) {
+    val existing = wifiLock
+    if (existing != null && existing.isHeld) return
+    val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return
+    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+    } else {
+      @Suppress("DEPRECATION")
+      WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    }
+    val lock = existing ?: wifi.createWifiLock(mode, WIFI_LOCK_TAG).apply {
+      setReferenceCounted(false)
+      wifiLock = this
+    }
+    try { lock.acquire() } catch (_: Exception) {}
+  }
+
+  @Synchronized
+  fun releaseWifiLock() {
+    val lock = wifiLock ?: return
+    try {
+      if (lock.isHeld) lock.release()
+    } catch (_: Exception) {}
+  }
+
+  private fun openAppDetails(context: Context) {
+    context.startActivity(
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
   }
 
   fun show(context: Context, id: Int, title: String, body: String, url: String?, ongoing: Boolean, alert: Boolean, channelName: String, options: Map<String, Any?>?) {
