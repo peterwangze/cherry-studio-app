@@ -109,7 +109,7 @@ fork 版自带自更新：设置 → 关于 → 检查更新，指向本仓库�
 | `eas.json` | preview profile 带 `APK_UPDATES_ENABLED=true`、`FORK_UPDATE_SOURCE=true` |
 | `scripts/withAppUpdates.js` | 写入 manifest 元数据 `expo.modules.appupdate.FORK_UPDATE_SOURCE`，原生据此跳过「必须是 `production-apk` 渠道」的判断 |
 | `modules/app-update/.../AppUpdateModule.kt` | 该元数据为 true 时直接允许 APK 安装（否则只有 `production-apk` 或 debuggable 空渠道允许） |
-| `src/backend/services/appUpdate/updateSource.ts` | fork 源 = `peterwangze/cherry-studio-app`，tag 形如 `v<上游版本>-preset-messages.<n>`，按「上游版本 → 序号」比较，资产按本机 ABI 选 `arm64-v8a` / `x86_64` |
+| `src/backend/services/appUpdate/updateSource.ts` | fork 源 = `peterwangze/cherry-studio-app`，tag 形如 `v<上游版本>-preset-messages.<n>`，按「上游版本 → 序号」比较；安装版本是四段数字 `0.7.0.<n>`，也能与裸版本 `0.7.0`（早期构建）比较；资产按本机 ABI 列表顺序选 `arm64-v8a` / `x86_64` |
 | `src/backend/services/appUpdate/appUpdateChannel.ts` | 第 4 个参数为 fork 标记时直接返回 `apk` 渠道 |
 
 JS 侧和原生侧是**两道独立的门**，缺任何一道都会得到「此安装不支持该更新方式」：JS 看
