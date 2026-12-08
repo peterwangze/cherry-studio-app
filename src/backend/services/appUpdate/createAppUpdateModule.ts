@@ -25,10 +25,21 @@ import { createApkDownload } from './createApkDownload';
 import { createMinimumVersionPolicy } from './minimumSupportedVersion';
 import { checkNativeDomesticStoreRelease } from './nativeDomesticStoreRelease';
 import { readReleaseNotes } from './releaseNotes';
-import { parseReleaseVersion } from './releaseVersion';
 import { runningUpdate } from './runningUpdate';
+import { type UpdateSource, getUpdateSource } from './updateSource';
 
 const CHECK_FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
+
+/** The upstream base a store minimum applies to; a fork build reports its release tag. */
+function installedBaseVersion(updateSource: UpdateSource, version: string | null): string | null {
+  if (!version) return null;
+  try {
+    return updateSource.tag.installed(version);
+  } catch {
+    // The version check rejects it later with a precise reason; keep the reported text here.
+    return version;
+  }
+}
 
 function apkCheckCooldown(error: unknown, now: number) {
   const retryAfterUntil = apkRetryAfterDeadline(error, now);
@@ -47,8 +58,11 @@ export function createAppUpdateModule(dependencies: {
     Platform.OS,
     runningUpdate.channel,
     __DEV__ && Constants.expoConfig?.extra?.isApkUpdatesEnabled === true,
+    Constants.expoConfig?.extra?.appUpdateSource === 'fork',
   );
-  const download = createApkDownload();
+  const updateSource = getUpdateSource();
+  const installedBase = installedBaseVersion(updateSource, Application.nativeApplicationVersion);
+  const download = createApkDownload(updateSource);
   const lifetime = new AbortController();
   let store: DomesticAppStore | null = null;
   if (channel === 'domestic-stores') {
@@ -82,6 +96,7 @@ export function createAppUpdateModule(dependencies: {
       currentVersion,
       source,
       signal,
+      updateSource,
       async (mirror, fetchRelease) => {
         const failedCheck = failedChecks.get(mirror);
         if (
@@ -120,7 +135,7 @@ export function createAppUpdateModule(dependencies: {
   }
 
   return {
-    ...createMinimumVersionPolicy(Application.nativeApplicationVersion, lifetime.signal),
+    ...createMinimumVersionPolicy(installedBase, lifetime.signal),
     channel,
     isEnabled: channel !== null,
     async check(signal, options): Promise<AppUpdateResult> {
@@ -129,7 +144,7 @@ export function createAppUpdateModule(dependencies: {
         return { status: 'unavailable', reason: 'unsupported' };
       const currentVersion = Application.nativeApplicationVersion?.trim();
       if (!currentVersion) return { status: 'unavailable', reason: 'unknownVersion' };
-      parseReleaseVersion(currentVersion);
+      updateSource.tag.installed(currentVersion);
       if (channel === 'apk') {
         if (!getNativeAppUpdate()?.isApkInstallationEnabled()) {
           return { status: 'unavailable', reason: 'nativeUnavailable' };
@@ -137,12 +152,11 @@ export function createAppUpdateModule(dependencies: {
         const region = await dependencies.getRegion();
         signal?.throwIfAborted();
         if (lifetime.signal.aborted) return { status: 'unavailable', reason: 'unsupported' };
-        const { result } = await checkApk(
-          currentVersion,
-          region === 'GLOBAL' ? 'github' : 'gitcode',
-          signal,
-          options?.force,
-        );
+        // GitCode mirrors upstream artefacts only, so a fork build reads its own GitHub releases
+        // regardless of where the device is; upstream keeps its region-selected mirror.
+        const apkSource =
+          updateSource.mirrorFallback === false || region === 'GLOBAL' ? 'github' : 'gitcode';
+        const { result } = await checkApk(currentVersion, apkSource, signal, options?.force);
         signal?.throwIfAborted();
         download.clearObsoleteFailure(result.status === 'available' ? result.id : null);
         return result;
@@ -261,7 +275,7 @@ export function createAppUpdateModule(dependencies: {
     },
     async download(release) {
       requireApk();
-      assertApkRelease(release, Application.nativeApplicationVersion?.trim() ?? '');
+      assertApkRelease(release, Application.nativeApplicationVersion?.trim() ?? '', updateSource);
       await download.download(release);
     },
     releaseNotes: (...args) => readReleaseNotes(...args),

@@ -10,7 +10,10 @@ const DOMESTIC_STORES_PROPERTY = 'cherry.appUpdate.domesticStoresEnabled';
 const VENDOR_REPOSITORY =
   '\n// Cherry app-update vendor SDKs\nallprojects {\n  repositories {\n    flatDir { dirs "$rootDir/../modules/app-update/android/libs" }\n  }\n}\n';
 
-module.exports = (config, { apkUpdatesEnabled, domesticStoresEnabled = false }) => {
+module.exports = (
+  config,
+  { apkUpdatesEnabled, domesticStoresEnabled = false, forkUpdateSource = false },
+) => {
   config = withGradleProperties(config, (mod) => {
     mod.modResults = mod.modResults.filter(
       (property) => property.type !== 'property' || property.key !== DOMESTIC_STORES_PROPERTY,
@@ -51,6 +54,13 @@ module.exports = (config, { apkUpdatesEnabled, domesticStoresEnabled = false }) 
       application,
       'expo.modules.appupdate.APK_UPDATES_ENABLED',
       String(apkUpdatesEnabled),
+    );
+    // A fork release declares its own update source, so the native gate does not wait for an
+    // upstream distribution channel that the fork never carries.
+    AndroidConfig.Manifest.addMetaDataItemToMainApplication(
+      application,
+      'expo.modules.appupdate.FORK_UPDATE_SOURCE',
+      String(forkUpdateSource),
     );
     return mod;
   });

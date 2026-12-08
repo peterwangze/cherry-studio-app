@@ -410,7 +410,11 @@ test('native installation capability and verified readiness are required indepen
   mockNative.isApkInstallationEnabled.mockReturnValue(true);
   await expect(updates.install()).rejects.toThrow('No verified APK');
   await updates.download(apk);
-  expect(mockAssertApk).toHaveBeenCalledWith(apk, '1.9.0');
+  expect(mockAssertApk).toHaveBeenCalledWith(
+    apk,
+    '1.9.0',
+    expect.objectContaining({ repository: 'CherryHQ/cherry-studio-app' }),
+  );
   expect(mockDownload.download).toHaveBeenCalledWith(apk);
   expect(mockNative.installApk).not.toHaveBeenCalled();
   mockDownload.getDownload.mockReturnValue({ status: 'ready' });

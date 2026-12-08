@@ -62,6 +62,28 @@ test('switching the same generated manifest to APK permits installation without 
   expect(apk.android.blockedPermissions).not.toContain(permission);
 });
 
+test('a fork release declares its own update source instead of an upstream channel', () => {
+  const result = withAppUpdates(config(), {
+    apkUpdatesEnabled: true,
+    forkUpdateSource: true,
+  });
+  const application = AndroidConfig.Manifest.getMainApplicationOrThrow(result.modResults);
+  expect(application['meta-data']).toContainEqual({
+    $: { 'android:name': 'expo.modules.appupdate.FORK_UPDATE_SOURCE', 'android:value': 'true' },
+  });
+  expect(result.modResults.manifest['uses-permission']).toContainEqual({
+    $: { 'android:name': permission },
+  });
+});
+
+test('a non-fork build explicitly records that it is not fork-sourced', () => {
+  const result = withAppUpdates(config(), { apkUpdatesEnabled: true });
+  const application = AndroidConfig.Manifest.getMainApplicationOrThrow(result.modResults);
+  expect(application['meta-data']).toContainEqual({
+    $: { 'android:name': 'expo.modules.appupdate.FORK_UPDATE_SOURCE', 'android:value': 'false' },
+  });
+});
+
 test('vendor archives resolve from a stable local repository without duplicating prebuild entries', () => {
   const first = withAppUpdates(config(), { apkUpdatesEnabled: false, domesticStoresEnabled: true });
   const second = withAppUpdates(first, { apkUpdatesEnabled: false, domesticStoresEnabled: true });

@@ -127,6 +127,7 @@
         "backgroundColor": "#F65D5D"
       },
       "package": "com.cherryai.cherrystudio_app",
+      "versionCode": 2,
       "predictiveBackGestureEnabled": false,
       "blockedPermissions": [
         "android.permission.RECEIVE_BOOT_COMPLETED",

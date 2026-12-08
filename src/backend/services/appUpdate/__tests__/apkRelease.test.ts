@@ -386,3 +386,13 @@ test('reads only the exact APK checksum and rejects missing or ambiguous entries
     await expect(readApkChecksum(available, new AbortController().signal)).rejects.toThrow();
   }
 });
+
+test.each([
+  ['two spaces (sha256sum text mode)', `${'a'.repeat(64)}  `],
+  ['space and asterisk (sha256sum binary mode)', `${'a'.repeat(64)} *`],
+  ['a single space (hand-assembled list)', `${'a'.repeat(64)} `],
+])('accepts a %s digest line', async (_label, prefix) => {
+  const hash = 'a'.repeat(64);
+  mockRequest.mockResolvedValueOnce({ data: `${prefix}${apk.name}\n` });
+  await expect(readApkChecksum(available, new AbortController().signal)).resolves.toBe(hash);
+});

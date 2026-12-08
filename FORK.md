@@ -98,6 +98,62 @@ cd android && ./gradlew assembleRelease
    构建前在本地把 `context.originModulePath` 和 `path.relative(...)` 的结果
    `.split(path.sep).join('/')`，**不要提交**这处改动。
 
+## 应用内检查更新
+
+fork 版自带自更新：设置 → 关于 → 检查更新，指向本仓库的 GitHub Release，应用内下载并拉起系统
+安装器。上游那条链路本来就有，fork 只换了源并打开开关，因此同步上游时要复核这四处：
+
+| 位置 | fork 的行为 |
+| --- | --- |
+| `app.config.ts` | `FORK_UPDATE_SOURCE=true` 时写入 `extra.appUpdateSource='fork'`，允许 `preview` 开启 APK 更新，并用 `APP_VERSION` 覆盖安装包的 versionName |
+| `eas.json` | preview profile 带 `APK_UPDATES_ENABLED=true`、`FORK_UPDATE_SOURCE=true` |
+| `scripts/withAppUpdates.js` | 写入 manifest 元数据 `expo.modules.appupdate.FORK_UPDATE_SOURCE`，原生据此跳过「必须是 `production-apk` 渠道」的判断 |
+| `modules/app-update/.../AppUpdateModule.kt` | 该元数据为 true 时直接允许 APK 安装（否则只有 `production-apk` 或 debuggable 空渠道允许） |
+| `src/backend/services/appUpdate/updateSource.ts` | fork 源 = `peterwangze/cherry-studio-app`，tag 形如 `v<上游版本>-preset-messages.<n>`，按「上游版本 → 序号」比较，资产按本机 ABI 选 `arm64-v8a` / `x86_64` |
+| `src/backend/services/appUpdate/appUpdateChannel.ts` | 第 4 个参数为 fork 标记时直接返回 `apk` 渠道 |
+
+JS 侧和原生侧是**两道独立的门**，缺任何一道都会得到「此安装不支持该更新方式」：JS 看
+`extra.appUpdateSource`，原生看 manifest 元数据。两者都由同一个 `FORK_UPDATE_SOURCE` 开关生成，
+所以只要构建时带上它就不会分叉。
+
+**发布时必须遵守**（否则应用内更新装不上或被判为旧版）：
+
+0. 构建自更新版本时，环境变量要同时传给 **prebuild 和 Gradle**：
+
+   ```bash
+   export PROFILE=preview FORK_UPDATE_SOURCE=true APK_UPDATES_ENABLED=true \
+     ANDROID_VERSION_CODE=<n> APP_VERSION=<上游版本>.<fork 序号>
+   pnpm exec expo prebuild --clean --platform android --no-install
+   cd android && ./gradlew :app:assembleRelease -PreactNativeArchitectures=<abi>
+   ```
+
+   `android/` 里嵌的 `assets/app.config` 是 Gradle 的 `createBundleReleaseJsAndAssets` 阶段
+   重新生成的，只给 prebuild 传变量会让产物回退成 `production` / `upstream`，表现为关于页
+   没有「检查更新」入口。判断方法：解出 APK 内的 `assets/app.config`，确认
+   `extra.appUpdateSource` 是 `fork`。
+1. `APP_VERSION` 用**四段数字**：前三段是上游版本，第 4 段是 fork 序号，必须与 tag 的 `.n`
+   一致——tag `v0.7.0-preset-messages.2` 对应 `APP_VERSION=0.7.0.2`。更新检查拿它和 latest
+   release 的 tag 比较；漏传会退回 `app.json` 的 `0.7.0`，已是最新版的用户也会被判为有更新
+   （下载后卡在原生 versionCode 校验）。不能直接把 tag 原文写进 versionName：Expo 的
+   prebuild 只匹配 `[\d.]+`，带字母会中断生成。
+2. `versionCode` 逐版递增。`app.json` 里有基线值，本地打包用 `ANDROID_VERSION_CODE=<n>` 覆盖；
+   原生 `AppUpdateModule.validateApk` 要求新包 `versionCode` 严格大于已装版本。
+3. tag 用 `v<上游版本>-preset-messages.<n>`，序号在同一上游版本内递增；更换功能后缀会让版本
+   比较直接报错，这是有意的。
+4. 资产名必须是 `cherry-studio-<tag 去掉 v>-android-<abi>.apk`，并附 `SHA256SUMS`；应用按本机
+   ABI 列表的**优先顺序**选第一个可用的 `arm64-v8a` / `x86_64`（x86_64 模拟器同时列出
+   arm64-v8a 时仍选 x86_64），文件名必须与资产名完全一致。`SHA256SUMS` 每行
+   `hash 文件名`，分隔符单空格、双空格或 ` *` 都接受。
+5. 覆盖安装依赖签名一致：沿用本机 `~/.android/debug.keystore`，换机器或证书重建后旧用户无法
+   就地升级。
+6. fork 只从 GitHub 读发布，不回退 GitCode（那里没有 fork 的资产）。国内网络需能访问
+   `api.github.com` 与 `github.com`。
+
+`0.7.0-preset-messages.1` 发布于 `APP_VERSION` 约定之前，versionName 是裸的 `0.7.0`。更新检查
+把这种裸版本视为同一上游版本的旧版，所以老用户仍会被提示升级到后续 fork 版本；装过一次带
+序号的版本后就按 tag 精确比较。`versionCode` 同理：必须在**首次发布带自更新的版本之前**就已经
+高于已装的旧包；已装旧版（versionCode 1）的用户需要手动安装一次新包才能进入自更新轨道。
+
 ## 发布 fork 版本
 
 fork 没有上游的 EAS 凭据和自建 Mac 构建机，走不了 [Native Releases](docs/guides/cloud-releases.md)

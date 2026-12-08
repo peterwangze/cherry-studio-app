@@ -4,9 +4,9 @@ import { createHttpClient, isHttpError } from '@/backend/services/http';
 import type { ApkUpdateRelease, AppUpdateResult } from '@/shared/contracts/appUpdate';
 
 import { normalizeReleaseNotes } from './releaseNotes';
-import { compareReleaseVersions } from './releaseVersion';
+import type { UpdateSource } from './updateSource';
+import { getUpdateSource } from './updateSource';
 
-const REPOSITORY = 'CherryHQ/cherry-studio-app';
 const MAX_RETRY_AFTER_MS = 60 * 60_000;
 const IMF_FIXDATE =
   /^(?<weekday>[A-Z][a-z]{2}), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/;
@@ -26,7 +26,8 @@ type RunApkReleaseCheck = (
   fetchRelease: FetchApkRelease,
 ) => ReturnType<FetchApkRelease>;
 const ReleaseSchema = z.object({
-  tag_name: z.string().regex(/^v?\d+\.\d+\.\d+$/),
+  // Any tag string; the source's own pattern decides whether it publishes this release.
+  tag_name: z.string(),
   prerelease: z.boolean(),
   release_status: z.string().optional(),
   draft: z.boolean().optional(),
@@ -48,7 +49,9 @@ const sources = {
       serviceName: 'AppUpdate',
       operation: 'apk.checksum',
       baseUrl: 'https://gitcode.com',
-      timeoutMs: 15_000,
+      // The published asset redirects to a CDN; a slow intercontinental hop must not turn a
+      // metadata read into a failed update.
+      timeoutMs: 60_000,
     }),
     origin: 'https://gitcode.com',
   },
@@ -64,7 +67,7 @@ const sources = {
       serviceName: 'AppUpdate',
       operation: 'apk.checksum',
       baseUrl: 'https://github.com',
-      timeoutMs: 15_000,
+      timeoutMs: 60_000,
     }),
     origin: 'https://github.com',
   },
@@ -74,25 +77,29 @@ export async function checkApkRelease(
   currentVersion: string,
   source: ApkReleaseSource,
   signal?: AbortSignal,
+  updateSource: UpdateSource = getUpdateSource(),
 ): Promise<AppUpdateResult> {
-  return (await checkApkReleaseWithSource(currentVersion, source, signal)).result;
+  return (await checkApkReleaseWithSource(currentVersion, source, signal, updateSource)).result;
 }
 
 export async function checkApkReleaseWithSource(
   currentVersion: string,
   source: ApkReleaseSource,
   signal?: AbortSignal,
+  updateSource: UpdateSource = getUpdateSource(),
   runCheck: RunApkReleaseCheck = (_source, fetchRelease) => fetchRelease(),
 ): Promise<{ source: ApkReleaseSource; result: ApkReleaseResult }> {
+  const target = updateSource;
   const { source: resolvedSource, release } = await fetchReleaseWithFallback(
     source,
+    target,
     runCheck,
     signal,
   );
   let result: ApkReleaseResult;
   if (!release) {
     result = { status: 'unavailable', reason: 'noRelease' };
-  } else if (compareReleaseVersions(release.latestVersion, currentVersion) <= 0) {
+  } else if (target.tag.compare(release.latestVersion, currentVersion) <= 0) {
     result = { status: 'upToDate', currentVersion };
   } else {
     result = {
@@ -156,12 +163,13 @@ function parseHttpDate(value: string, now: number): number | undefined {
 
 async function fetchReleaseWithFallback(
   source: ApkReleaseSource,
+  updateSource: UpdateSource,
   runCheck: RunApkReleaseCheck,
   signal?: AbortSignal,
 ) {
   const fetchFrom = async (mirror: ApkReleaseSource) => ({
     source: mirror,
-    release: await runCheck(mirror, () => fetchReleaseFromSource(mirror, signal)),
+    release: await runCheck(mirror, () => fetchReleaseFromSource(mirror, updateSource, signal)),
   });
   signal?.throwIfAborted();
   try {
@@ -169,6 +177,7 @@ async function fetchReleaseWithFallback(
   } catch (primaryError) {
     signal?.throwIfAborted();
     if (!isHttpError(primaryError) || primaryError.status !== 429) throw primaryError;
+    if (!updateSource.mirrorFallback) throw primaryError;
 
     const alternate = source === 'gitcode' ? 'github' : 'gitcode';
     try {
@@ -192,12 +201,16 @@ async function fetchReleaseWithFallback(
   }
 }
 
-async function fetchReleaseFromSource(source: ApkReleaseSource, signal?: AbortSignal) {
+async function fetchReleaseFromSource(
+  source: ApkReleaseSource,
+  updateSource: UpdateSource,
+  signal?: AbortSignal,
+) {
   let data: unknown;
   try {
     const response = await sources[source].api.request<unknown>({
       method: 'GET',
-      path: `/repos/${REPOSITORY}/releases/latest`,
+      path: `/repos/${updateSource.repository}/releases/latest`,
       ...(source === 'gitcode' ? { query: { type: 'latest' } } : {}),
       maxResponseBytes: 512_000,
       signal,
@@ -208,8 +221,11 @@ async function fetchReleaseFromSource(source: ApkReleaseSource, signal?: AbortSi
     throw error;
   }
   const release = ReleaseSchema.parse(data);
-  const latestVersion = release.tag_name.replace(/^v/, '');
-  const urls = apkReleaseUrls(release.tag_name, source);
+  // Malformed metadata is an error, not a missing release: every tag this source rejects at the
+  // shape level is malformed for that source.
+  if (!updateSource.tag.pattern.test(release.tag_name)) throw new Error('Invalid release tag');
+  const latestVersion = updateSource.tag.version(release.tag_name);
+  const urls = apkReleaseUrls(release.tag_name, source, updateSource);
   const hasAttachment = (name: string, url: string) =>
     release.assets.some(
       (asset) =>
@@ -220,29 +236,49 @@ async function fetchReleaseFromSource(source: ApkReleaseSource, signal?: AbortSi
   if (
     release.prerelease ||
     (source === 'gitcode' ? release.release_status !== 'latest' : release.draft !== false) ||
-    !hasAttachment(`cherry-studio-${latestVersion}-android.apk`, urls.downloadUrl) ||
-    !hasAttachment('SHA256SUMS', urls.checksumUrl)
+    !hasAttachment(updateSource.apkAssetName(release.tag_name), urls.downloadUrl) ||
+    !hasAttachment(updateSource.checksumAssetName, urls.checksumUrl)
   ) {
     return null;
   }
   return { latestVersion, notes: normalizeReleaseNotes(release.body), ...urls };
 }
 
-export function assertApkRelease(release: ApkUpdateRelease, currentVersion: string): void {
-  getApkReleaseSource(release);
-  if (compareReleaseVersions(release.latestVersion, currentVersion) <= 0)
+export function assertApkRelease(
+  release: ApkUpdateRelease,
+  currentVersion: string,
+  updateSource?: UpdateSource,
+): void {
+  const target = updateSource ?? getUpdateSource();
+  getApkReleaseSource(release, target);
+  if (target.tag.compare(release.latestVersion, currentVersion) <= 0)
     throw new Error('Invalid APK release');
 }
 
-function getApkReleaseSource(release: ApkUpdateRelease): ApkReleaseSource {
-  const tag =
-    /^https:\/\/(?:gitcode\.com|github\.com)\/CherryHQ\/cherry-studio-app\/releases\/download\/(v?\d+\.\d+\.\d+)\//.exec(
-      release.downloadUrl,
-    )?.[1];
-  if (!tag) throw new Error('Invalid APK download URL');
-  const source = new URL(release.downloadUrl).hostname === 'gitcode.com' ? 'gitcode' : 'github';
-  const urls = apkReleaseUrls(tag, source);
-  const version = tag.replace(/^v/, '');
+function getApkReleaseSource(
+  release: ApkUpdateRelease,
+  updateSource: UpdateSource,
+): ApkReleaseSource {
+  let url: URL;
+  try {
+    url = new URL(release.downloadUrl);
+  } catch {
+    throw new Error('Invalid APK download URL');
+  }
+  if (
+    url.protocol !== 'https:' ||
+    (url.hostname !== 'github.com' && url.hostname !== 'gitcode.com')
+  )
+    throw new Error('Invalid APK download URL');
+  const source = url.hostname === 'gitcode.com' ? 'gitcode' : 'github';
+  const prefix = `/${updateSource.repository}/releases/download/`;
+  if (!url.pathname.startsWith(prefix)) throw new Error('Invalid APK download URL');
+  const segment = url.pathname.slice(prefix.length).split('/')[0];
+  if (!segment) throw new Error('Invalid APK download URL');
+  const tag = decodeURIComponent(segment);
+  if (!updateSource.tag.pattern.test(tag)) throw new Error('Invalid APK tag');
+  const urls = apkReleaseUrls(tag, source, updateSource);
+  const version = updateSource.tag.version(tag);
   if (
     release.downloadUrl !== urls.downloadUrl ||
     release.checksumUrl !== urls.checksumUrl ||
@@ -256,8 +292,10 @@ function getApkReleaseSource(release: ApkUpdateRelease): ApkReleaseSource {
 export async function readApkChecksum(
   release: ApkUpdateRelease,
   signal: AbortSignal,
+  updateSource?: UpdateSource,
 ): Promise<string> {
-  const source = getApkReleaseSource(release);
+  const target = updateSource ?? getUpdateSource();
+  const source = getApkReleaseSource(release, target);
   const { data } = await sources[source].attachments.request<string>({
     method: 'GET',
     path: new URL(release.checksumUrl).pathname,
@@ -265,19 +303,21 @@ export async function readApkChecksum(
     maxResponseBytes: 16_384,
     signal,
   });
-  const filename = `cherry-studio-${release.latestVersion}-android.apk`;
+  const filename = target.apkAssetName(`v${release.latestVersion}`);
   const matches = data.split(/\r?\n/).flatMap((line) => {
-    const match = /^([a-fA-F0-9]{64}) [ *](\S+)$/.exec(line);
+    // `sha256sum` writes "hash  name" (binary-mode "*"), but a hand-assembled list may use a
+    // single space; both identify the same digest.
+    const match = /^([a-fA-F0-9]{64}) [ *]?(\S+)$/.exec(line);
     return match?.[2] === filename ? [match[1]!.toLowerCase()] : [];
   });
   if (matches.length !== 1) throw new Error('Missing or ambiguous APK checksum');
   return matches[0]!;
 }
 
-function apkReleaseUrls(tag: string, source: ApkReleaseSource) {
-  const base = `${sources[source].origin}/${REPOSITORY}/releases/download/${tag}`;
+function apkReleaseUrls(tag: string, source: ApkReleaseSource, updateSource: UpdateSource) {
+  const base = `${sources[source].origin}/${updateSource.repository}/releases/download/${tag}`;
   return {
-    downloadUrl: `${base}/cherry-studio-${tag.replace(/^v/, '')}-android.apk`,
-    checksumUrl: `${base}/SHA256SUMS`,
+    downloadUrl: `${base}/${updateSource.apkAssetName(tag)}`,
+    checksumUrl: `${base}/${updateSource.checksumAssetName}`,
   };
 }

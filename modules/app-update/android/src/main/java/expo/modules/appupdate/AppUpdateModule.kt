@@ -109,6 +109,9 @@ class AppUpdateModule : Module() {
   private fun apkInstallationEnabled(): Boolean {
     val info = context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
     if (info.metaData?.getBoolean("expo.modules.appupdate.APK_UPDATES_ENABLED", false) != true) return false
+    // A fork build publishes its own signed APK, so its own opt-in is the whole condition; it has
+    // no upstream distribution channel to match.
+    if (info.metaData?.getBoolean("expo.modules.appupdate.FORK_UPDATE_SOURCE", false) == true) return true
     val channel = nativeChannel()
     return channel == "production-apk" ||
       (channel.isEmpty() && info.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)

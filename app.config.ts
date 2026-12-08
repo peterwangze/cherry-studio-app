@@ -19,6 +19,22 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       `Invalid DOMESTIC_STORES_ENABLED: ${domesticStoresSetting}. Expected true or false.`,
     );
   }
+  // A fork publishes its own signed releases, so it declares both the source and the enablement.
+  const forkUpdateSetting = process.env.FORK_UPDATE_SOURCE ?? 'false';
+  if (!['true', 'false'].includes(forkUpdateSetting)) {
+    throw new Error(`Invalid FORK_UPDATE_SOURCE: ${forkUpdateSetting}. Expected true or false.`);
+  }
+  const forkUpdates = forkUpdateSetting === 'true';
+  // A fork release must report which revision it was published as, otherwise the updater cannot
+  // tell a current install from an outdated one. Expo's native generation only accepts a version
+  // name made of digits and dots, so a fork release reports its base version plus the revision as
+  // a fourth component: tag `v0.7.0-preset-messages.2` is built with `APP_VERSION=0.7.0.2`.
+  const appVersion = process.env.APP_VERSION ?? config.version;
+  if (appVersion && !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(appVersion)) {
+    throw new Error(
+      `Invalid APP_VERSION: ${appVersion}. Expected a numeric version such as 0.7.0 or 0.7.0.2.`,
+    );
+  }
 
   const suffix = profile === 'development' ? '.dev' : profile === 'preview' ? '.preview' : '';
   const bundleIdentifier = `${config.ios!.bundleIdentifier}${suffix}`;
@@ -46,6 +62,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
           ? `${config.name} Preview`
           : config.name!,
     slug: config.slug!,
+    version: appVersion,
     scheme: `cherrystudio${suffix.replace('.', '-')}`,
     updates: {
       ...config.updates,
@@ -70,21 +87,36 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         ],
       },
     },
-    android: { ...config.android, package: `${config.android!.package}${suffix}` },
+    android: {
+      ...config.android,
+      // Fork releases are installed over each other by the in-app updater, which requires the new
+      // package to carry a strictly higher versionCode. EAS assigns it for cloud builds; a local
+      // release build passes one explicitly.
+      versionCode: process.env.ANDROID_VERSION_CODE
+        ? Number(process.env.ANDROID_VERSION_CODE)
+        : config.android?.versionCode,
+      package: `${config.android!.package}${suffix}`,
+    },
     plugins: [
       [
         './scripts/withAppUpdates.js',
         {
           // Profile env is shared by build submission, native generation and OTA fingerprints.
           domesticStoresEnabled: domesticStoresSetting === 'true',
+          // A fork preview build installs its own signed APK; leaving the flag off keeps the
+          // upstream preview profile unchanged.
           apkUpdatesEnabled:
-            profile !== 'preview' &&
+            (forkUpdates || profile !== 'preview') &&
             apkUpdatesSetting === 'true' &&
             !['production-google-play', 'production-domestic-stores'].includes(
               process.env.EAS_BUILD_PROFILE ?? '',
             ),
+          forkUpdateSource: forkUpdates,
         },
-      ] as [string, { apkUpdatesEnabled: boolean; domesticStoresEnabled: boolean }],
+      ] as [
+        string,
+        { apkUpdatesEnabled: boolean; domesticStoresEnabled: boolean; forkUpdateSource: boolean },
+      ],
       ...(profile === 'production' ? ['./scripts/withAndroidReleaseOptimization.js'] : []),
       ...(config.plugins ?? []),
       '@preeternal/react-native-file-hash',
@@ -146,6 +178,8 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       // Packaged builds gate on the native `production-apk` channel; only development reads the flag.
       // Native APK installation capability is separately embedded by withAppUpdates.
       isApkUpdatesEnabled: profile === 'development' && apkUpdatesSetting === 'true',
+      // The update service reads this to select the release source and compare fork versions.
+      appUpdateSource: forkUpdates ? 'fork' : 'upstream',
       sentryEnvironment: profile,
       reporting,
       eas: {

@@ -5,6 +5,7 @@ import type { ApkUpdateRelease } from '@/shared/contracts/appUpdate';
 
 import { readApkChecksum } from '../apkRelease';
 import { createApkDownload } from '../createApkDownload';
+import { UPSTREAM_SOURCE } from '../updateSource';
 
 jest.mock('expo-file-system/legacy', () => ({
   cacheDirectory: 'file:///cache/',
@@ -48,7 +49,7 @@ beforeEach(() => {
 });
 
 test('deduplicates concurrent requests and publishes ready only after verification and cleanup', async () => {
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   const states: string[] = [];
   const unsubscribe = updates.subscribeDownload(() => states.push(updates.getDownload().status));
   const first = updates.download(release);
@@ -71,7 +72,7 @@ test('deduplicates concurrent requests and publishes ready only after verificati
 
 test('checksum mismatch cannot become installable and retry starts a new transfer', async () => {
   jest.mocked(hashLocalFile).mockResolvedValueOnce('b'.repeat(64));
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.download(release);
   expect(updates.getDownload()).toEqual({ status: 'failed', release, reason: 'verification' });
   expect(FileSystem.moveAsync).not.toHaveBeenCalled();
@@ -82,7 +83,7 @@ test('checksum mismatch cannot become installable and retry starts a new transfe
 
 test('HTTP failure is not treated as a downloaded APK', async () => {
   mockTask.downloadAsync.mockResolvedValue({ status: 404 });
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.download(release);
   expect(updates.getDownload()).toEqual({ status: 'failed', release, reason: 'download' });
   expect(FileSystem.moveAsync).not.toHaveBeenCalled();
@@ -96,7 +97,7 @@ test('a completed cached file is reverified before reuse', async () => {
     size: 100,
     modificationTime: 1,
   });
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.download(release);
   expect(hashLocalFile).toHaveBeenCalledWith(
     'file:///cache/app-updates/update.apk',
@@ -114,7 +115,7 @@ test('cancellation during metadata loading joins cleanup without claiming failur
         if (signal.aborted) reject(signal.reason);
       }),
   );
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   const pending = updates.download(release);
   await Promise.resolve();
   await updates.cancelDownload();
@@ -126,13 +127,13 @@ test('cancellation during metadata loading joins cleanup without claiming failur
 });
 
 test('disposal rejects new transfers', async () => {
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.dispose();
   await expect(updates.download(release)).rejects.toThrow('stopped');
 });
 
 test('native package rejection forces a fresh download instead of reusing the rejected file', async () => {
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.download(release);
   updates.invalidateReady();
   expect(updates.getDownload()).toEqual({ status: 'failed', release, reason: 'verification' });
@@ -151,7 +152,7 @@ test.each(['apk:2.1.0', null])(
   'a replacement or withdrawn release (%s) clears the obsolete failure and notifies consumers',
   async (latestReleaseId) => {
     mockTask.downloadAsync.mockResolvedValueOnce({ status: 404 });
-    const updates = createApkDownload();
+    const updates = createApkDownload(UPSTREAM_SOURCE);
     await updates.download(release);
     expect(updates.getDownload().status).toBe('failed');
     const changes = jest.fn();
@@ -166,7 +167,7 @@ test.each(['apk:2.1.0', null])(
 );
 
 test('a check for the same release preserves its failure and package rejection', async () => {
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   await updates.download(release);
   updates.invalidateReady();
   const failed = updates.getDownload();
@@ -186,7 +187,7 @@ test('a check for the same release preserves its failure and package rejection',
 });
 
 test('a new release does not discard an active or ready package', async () => {
-  const updates = createApkDownload();
+  const updates = createApkDownload(UPSTREAM_SOURCE);
   const pending = updates.download(release);
   const downloading = updates.getDownload();
   updates.clearObsoleteFailure('apk:2.1.0');

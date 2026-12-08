@@ -2,6 +2,8 @@ import { createHttpClient } from '@/backend/services/http';
 import type { AppUpdateRelease } from '@/shared/contracts/appUpdate';
 import { loggerService } from '@/shared/core/logger/LoggerService';
 
+import { type UpdateSource, getUpdateSource } from './updateSource';
+
 const logger = loggerService.withContext('AppUpdateReleaseNotes');
 const github = createHttpClient({
   serviceName: 'AppUpdate',
@@ -39,6 +41,7 @@ export function normalizeReleaseNotes(body: string | null | undefined): string |
 export async function readReleaseNotes(
   release: AppUpdateRelease,
   language: string,
+  updateSource: UpdateSource = getUpdateSource(),
 ): Promise<string | null> {
   if (
     release.channel !== 'apk' &&
@@ -57,7 +60,7 @@ export async function readReleaseNotes(
   try {
     const { data } = await (wantsChinese ? gitcode : github).request<{ body?: string | null }>({
       method: 'GET',
-      path: `/repos/CherryHQ/cherry-studio-app/releases/tags/v${release.latestVersion}`,
+      path: `/repos/${updateSource.repository}/releases/tags/v${release.latestVersion}`,
       maxResponseBytes: 512_000,
     });
     return normalizeReleaseNotes(data.body) ?? release.notes;

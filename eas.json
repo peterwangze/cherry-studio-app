@@ -36,7 +36,9 @@
       "node": "24.19.0",
       "pnpm": "12.2.1",
       "env": {
-        "PROFILE": "preview"
+        "PROFILE": "preview",
+        "APK_UPDATES_ENABLED": "true",
+        "FORK_UPDATE_SOURCE": "true"
       },
       "android": {
         "buildType": "apk",

@@ -5,12 +5,13 @@ import type { ApkUpdateRelease, AppUpdateDownload } from '@/shared/contracts/app
 import { loggerService } from '@/shared/core/logger/LoggerService';
 
 import { readApkChecksum } from './apkRelease';
+import type { UpdateSource } from './updateSource';
 
 const MAX_APK_BYTES = 1024 * 1024 * 1024;
 const logger = loggerService.withContext('AppUpdate');
 
 /** One transfer per app generation. Route unmount unsubscribes; bootstrap disposal cancels and joins. */
-export function createApkDownload() {
+export function createApkDownload(updateSource: UpdateSource) {
   let state: AppUpdateDownload = { status: 'idle' };
   const listeners = new Set<() => void>();
   let active: { controller: AbortController; promise: Promise<void> } | undefined;
@@ -30,7 +31,7 @@ export function createApkDownload() {
     try {
       if (!FileSystem.cacheDirectory) throw new Error('Update storage unavailable');
       const directory = `${FileSystem.cacheDirectory}app-updates/`;
-      const expectedHash = await readApkChecksum(release, signal);
+      const expectedHash = await readApkChecksum(release, signal, updateSource);
       await downloadFile({
         url: release.downloadUrl,
         destination: `${directory}update.apk`,
